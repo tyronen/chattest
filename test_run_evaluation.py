@@ -191,6 +191,7 @@ class EvaluationTests(unittest.TestCase):
         catalog_lookups = []
         codex_version = 'codex-cli 1.0'
         codex_levels = ['medium', 'low']
+        kimi_reason = 'Kimi said "no", with details.\nA | B'
 
         def api(url, key, timeout, payload=None):
             if url.endswith('/models'):
@@ -198,7 +199,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(payload['model'], kimi)
             self.assertEqual(payload['reasoning'], {'effort': 'none'})
             calls.append('kimi')
-            verdict = json.dumps({'pass': False, 'score': 0.30, 'reason': 'Kimi verdict'})
+            verdict = json.dumps({'pass': False, 'score': 0.30, 'reason': kimi_reason})
             return {'model': kimi, 'choices': [{'message': {'content': verdict}}], 'usage': {'cost': 0.004}}
 
         def codex(command, **kwargs):
@@ -257,10 +258,12 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(app.main([], root), 0)
             self.assertEqual(calls, ['login', 'sol', 'kimi'])
             self.assertEqual(json.loads(metadata_cache.read_text())['efforts'], {'gpt-6.2-sol': ['medium', 'low']})
-            for prefix, backend, effort, used, cached in (
-                ('gpt-6.2-sol-low', 'codex', 'low', 'low', False),
-                ('meta-muse-wonder-minimal', 'openrouter', 'minimal', 'medium', True),
-                ('moonshotai-kimi-k3.1-pro-none', 'openrouter', 'none', 'none', False),
+            for prefix, backend, effort, used, cached, status, score, reason in (
+                ('gpt-6.2-sol-low', 'codex', 'low', 'low', False, 'pass', '0.600', 'Sol verdict'),
+                ('meta-muse-wonder-minimal', 'openrouter', 'minimal', 'medium', True,
+                 'pass', '0.900', 'Wonder verdict'),
+                ('moonshotai-kimi-k3.1-pro-none', 'openrouter', 'none', 'none', False,
+                 'fail', '0.300', kimi_reason),
             ):
                 result = json.loads((output / f'results-{prefix}.json').read_text())
                 self.assertEqual(result['candidate_reasoning_mode'], 'lowest')
@@ -270,7 +273,13 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(result['judge_backend'], backend)
                 self.assertEqual(result['results'][0]['verdict_cached'], cached)
                 self.assertTrue(result['results'][0]['response_cached'])
-                self.assertIn(f'`{effort}` reasoning', (output / f'results-{prefix}.md').read_text())
+                self.assertFalse((output / f'results-{prefix}.md').exists())
+                with (output / f'results-{prefix}.csv').open(encoding='utf-8', newline='') as file:
+                    self.assertEqual(list(csv.reader(file)), [
+                        ['Model', 'Candidate reasoning', 'Message', 'Judge reasoning',
+                         'Result', 'Score', 'Latency (s)', 'Reason'],
+                        ['lab/model', 'fixed (no reasoning control)', 'Case', used, status, score, '1.200', reason],
+                    ])
             with (output / 'results.csv').open(newline='') as file:
                 self.assertEqual(list(csv.reader(file)), [
                     ['model version', 'candidate reasoning', 'muse-wonder-medium pass', 'gpt-6.2-sol pass',

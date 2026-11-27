@@ -700,58 +700,34 @@ def summarize(results):
     return summary
 
 
-SUMMARY_COLUMNS = ('Model version', 'Candidate reasoning', 'Pass / judged', 'Errors', 'Mean score',
-                   'Median latency (s)', 'Responses (USD)', 'Judging (USD)')
-
-
-def number(value, precision=3):
-    return '' if value is None else f'{value:.{precision}f}'
-
-
-def summary_table(summary):
-    yield SUMMARY_COLUMNS
-    for model, row in summary.items():
-        yield (row['model_version'] or model, row['reasoning_level'] or '',
-               f"{row['passed']} / {row['judged']}", row['errors'], number(row['mean_score']),
-               number(row['median_latency_seconds']), number(row['response_cost_usd'], 6),
-               number(row['judge_cost_usd'], 6))
+def number(value):
+    return '' if value is None else f'{value:.3f}'
 
 
 def judge_efforts(results):
     return sorted({row['judge_reasoning'] for row in results if 'judge_reasoning' in row})
 
 
-def write_report(output, judge, mode, results):
-    def markdown_row(values):
-        cells = [str(value).replace('|', '\\|').replace('\n', ' ') for value in values]
-        return '| ' + ' | '.join(value or '—' for value in cells) + ' |'
+def write_judge_csv(path, results):
+    details = StringIO(newline='')
+    writer = csv.writer(details)
+    writer.writerow(['Model', 'Candidate reasoning', 'Message', 'Judge reasoning',
+                     'Result', 'Score', 'Latency (s)', 'Reason'])
+    for row in results:
+        writer.writerow((row['model'], row.get('reasoning_level'), row.get('topic'),
+                         row.get('judge_reasoning'), row['status'], number(row.get('score')),
+                         number(row.get('latency_seconds')), row['reason']))
+    write_text(path, details.getvalue())
 
-    summary = summarize(results)
-    efforts = judge_efforts(results)
+
+def write_report(output, judge, mode, results):
     write_json(output / f'{judge.report_stem}.json', {
         'judge': judge.requested, 'judge_version': judge.version, 'judge_backend': judge.backend,
-        'judge_reasoning': judge.effort, 'judge_reasoning_used': efforts,
+        'judge_reasoning': judge.effort, 'judge_reasoning_used': judge_efforts(results),
         'candidate_reasoning_mode': mode, 'min_score': MIN_SCORE,
-        'summary': summary, 'results': results,
+        'summary': summarize(results), 'results': results,
     })
-    lines = ['# Conversation evaluation', '',
-             f'Candidate reasoning mode `{mode}`. New verdicts from `{judge.version}` via {judge.backend} '
-             f'use `{judge.effort}` reasoning. A pass requires a true verdict and a score of at least {MIN_SCORE}.', '']
-    if efforts:
-        lines += ['Reasoning used for saved verdicts in this report is ' + ', '.join(f'`{effort}`' for effort in efforts) + '.', '']
-    if any(row.get('reasoning_source') in ('catalog-default', 'vendor-default') for row in results):
-        lines += ['Historical provider defaults use current OpenRouter and vendor documentation for the same model version.', '']
-    table = summary_table(summary)
-    lines += [markdown_row(next(table)), markdown_row(['---'] * len(SUMMARY_COLUMNS))]
-    lines.extend(markdown_row(values) for values in table)
-    lines += ['', '| Model | Candidate reasoning | Message | Judge reasoning | Result | Score | Latency (s) | Reason |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- |']
-    for row in results:
-        values = (row['model'], row.get('reasoning_level', '—'), row.get('topic', '—'),
-                  row.get('judge_reasoning', '—'), row['status'], number(row.get('score')),
-                  number(row.get('latency_seconds')), row['reason'])
-        lines.append(markdown_row(values))
-    write_text(output / f'{judge.report_stem}.md', '\n'.join(lines) + '\n')
+    write_judge_csv(output / f'{judge.report_stem}.csv', results)
 
 
 def write_aggregate(output, reports):

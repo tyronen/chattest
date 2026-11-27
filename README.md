@@ -19,9 +19,9 @@ The runner defaults to the lowest reasoning setting OpenRouter exposes for each 
 
 Answers are cached under `responses/cache/` using the model version, reasoning settings, tools, system prompt, and user message. Verdicts are cached under `evaluation-results/verdicts/` using the exact answer, judge version, backend, and instructions. The runner reuses a saved verdict across changes to the judge's reasoning effort. Changing a case title retains the cache. Editing its body or changing the generation settings requires a new answer. Changing a judge's version, backend, or instructions requires a new verdict for that judge.
 
-Each judge gets `evaluation-results/results-<model>-<effort>.md` and `.json`. The filename shows the effort for fresh verdicts, and each saved verdict shows the effort used to produce it. The original Muse Wonder verdicts retain their documented provider-default effort of `medium`.
+Each judge gets `evaluation-results/results-<model>-<effort>.csv` with one row per evaluation result, including the verdict, score, latency, and reason. The filename shows the effort for fresh verdicts, and each saved verdict shows the effort used to produce it. The original Muse Wonder verdicts retain their documented provider-default effort of `medium`. The companion `.json` includes costs and full evaluation records.
 
-`evaluation-results/results.csv` shows each judge's pass count and mean score for each candidate model, followed by the mean pass count and mean score across judges. The two means are filled once every judge has scored every answer for that candidate. The detailed judge reports contain latency, costs, and individual verdicts. Codex judging uses the signed-in account's allowance.
+`evaluation-results/results.csv` shows each judge's pass count and mean score for each candidate model, followed by the mean pass count and mean score across judges. The two means are filled once every judge has scored every answer for that candidate. Codex judging uses the signed-in account's allowance.
 
 The original batch reports are in `evaluation-results/legacy-batches.zip`. The original answer files are under `responses/<topic>/`.
 
