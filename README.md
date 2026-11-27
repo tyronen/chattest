@@ -1,10 +1,11 @@
 # Conversation evaluation
 
-Run `run_evaluation.py` with Python 3.9+ on macOS or Linux. It reads three files from the project directory.
+Run `run_evaluation.py` with Python 3.9+ on macOS or Linux. It reads four files from the project directory.
 
 - `models.txt` lists OpenRouter model IDs, one per line. Blank lines, comments, and duplicate IDs are ignored.
 - `system-prompt.md` supplies the shared system prompt.
 - `user-messages.md` holds the cases. Each H1 is a case title. Its body is the user message.
+- `judges.csv` lists the judge model and reasoning effort in `model,reasoning` columns.
 
 ```sh
 python3 run_evaluation.py --dry-run
@@ -12,12 +13,16 @@ export OPENROUTER_API_KEY='your-key'
 python3 run_evaluation.py
 ```
 
-The dry run reads the public OpenRouter model catalog and counts cache misses. The full run generates missing answers with OpenRouter's web search, date and time, and web fetch tools available. Muse Wonder then grades answers that lack a matching verdict. A pass requires a positive verdict and a score of at least 0.6. Failed API calls are retried on the next run. A failed rubric verdict is cached and reused.
+The dry run reads the public OpenRouter model catalog and shows how many generations and judgments each run needs. The full run generates missing answers with OpenRouter's web search, date and time, and web fetch tools available. Each configured judge receives only answers it still needs to grade. GPT judges use the Codex CLI with an existing ChatGPT login. Other judges use OpenRouter. A judge's pass requires a positive verdict and a score of at least 0.6. A later run retries failed requests and reuses saved pass and fail verdicts.
 
 The runner defaults to the lowest reasoning setting OpenRouter exposes for each model. Binary models use `off` and `on`. For example, the provider default for MiMo V2.6 Flash and Pro is `on`, and the runner selects `off`. Models with named efforts can use `none` where available. Each report row shows the reasoning setting and resolved model version. The JSON report also includes returned usage and the elapsed request time when measured. `--reasoning default` runs the same matrix without setting reasoning explicitly. OpenRouter requests and tool usage may incur charges. [Xiaomi MiMo reasoning controls](https://mimo.mi.com/docs/en-US/api/chat/responses-post)
 
-Answers are cached under `responses/cache/` using the model version, reasoning settings, tools, system prompt, and user message. Verdicts are cached under `evaluation-results/verdicts/` using the exact answer and the judge version and instructions. Changing a case title retains the cache. Editing its body or changing the generation settings requires a new answer. Changing the judge version or instructions keeps the answer and requires a new verdict.
+Answers are cached under `responses/cache/` using the model version, reasoning settings, tools, system prompt, and user message. Verdicts are cached under `evaluation-results/verdicts/` using the exact answer, judge version, reasoning setting, and instructions. Changing a case title retains the cache. Editing its body or changing the generation settings requires a new answer. Changing a judge's version, effort, or instructions requires a new verdict for that judge.
 
-The latest report goes to `evaluation-results/results.md` and `evaluation-results/results.json`. The original batch reports are in `evaluation-results/legacy-batches.zip`. For requests that omitted the reasoning setting, the runner assumes today's documented provider default also applied to earlier runs of the same model version. It reuses the saved answer and verdict when the setting matches. The JSON report records the source of the reasoning setting. The original response files are under `responses/<topic>/`.
+Each judge gets `evaluation-results/results-<model>-<effort>.md` and `.json`. Both report candidate and judge reasoning separately. A cached provider-default verdict is reusable when the documented default for that model version matches the configured effort. This includes the existing Muse Wonder verdicts at `medium`.
+
+`evaluation-results/results.csv` shows each judge's pass count and mean score for each candidate model, followed by the mean pass count and mean score across judges. The two means are filled once every judge has scored every answer for that candidate. The detailed judge reports contain latency, costs, and individual verdicts. Codex judging uses the signed-in account's allowance.
+
+The original batch reports are in `evaluation-results/legacy-batches.zip`. The original answer files are under `responses/<topic>/`.
 
 Run the offline tests with `python3 -m unittest -v`.

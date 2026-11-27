@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """Generate and grade every model and message, resuming from local caches."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import csv
 from dataclasses import dataclass
 import fcntl
 from hashlib import sha256
+from io import StringIO
 import json
 import math
 import os
 from pathlib import Path
 import re
-from statistics import median
+from statistics import mean, median
+import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
 API = 'https://openrouter.ai/api/v1'
-JUDGE = 'meta/muse-wonder'
 MIN_SCORE = 0.6
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 # Xiaomi documents these MiMo releases as binary, with thinking enabled by default.
@@ -82,10 +85,31 @@ class Model:
 
 
 @dataclass(frozen=True)
+class Judge:
+    requested: str
+    slug: str
+    version: str
+    effort: str
+    backend: str = 'openrouter'
+    default_effort: str = None
+
+    @property
+    def report_stem(self):
+        return f'results-{self.requested.replace("/", "-")}-{self.effort}'
+
+
+@dataclass(frozen=True)
 class Trial:
     model: Model
     case: Case
     response_key: str
+
+
+@dataclass(frozen=True)
+class SavedAnswer:
+    key: str
+    response: dict
+    cached: bool
 
 
 def read_cases(path):
@@ -128,6 +152,29 @@ def read_models(path):
     if not models:
         raise ValueError('models.txt contains no model IDs')
     return models
+
+
+def read_judges(path, catalog):
+    with path.open(encoding='utf-8-sig', newline='') as file:
+        records = csv.reader(file, skipinitialspace=True, strict=True)
+        if next(records, None) != ['model', 'reasoning']:
+            raise ValueError('judges.csv must start with the header model,reasoning')
+        judges = []
+        for record in records:
+            if not record:
+                continue
+            if len(record) != 2:
+                raise ValueError(f'judges.csv line {records.line_num} requires a model and reasoning setting')
+            model_id, effort = (value.strip() for value in record)
+            if not re.fullmatch(r'~?[\w.:-]+(?:/[\w.:-]+)?', model_id):
+                raise ValueError(f'Invalid judge model ID on judges.csv line {records.line_num}: {model_id!r}')
+            judges.append(resolve_judge(catalog, model_id, effort))
+    if not judges:
+        raise ValueError('judges.csv contains no judges')
+    distinct = {(judge.backend, judge.version, judge.effort) for judge in judges}
+    if len(distinct) != len(judges) or len({judge.report_stem for judge in judges}) != len(judges):
+        raise ValueError('judges.csv contains duplicate judges or report names')
+    return judges
 
 
 def api_json(url, api_key, timeout, payload=None):
@@ -231,6 +278,20 @@ def resolve_model(catalog, model_id, mode):
     return Model(model_id, row['id'], row.get('canonical_slug') or row['id'], label, setting, default, source)
 
 
+def resolve_judge(catalog, model_id, effort):
+    if model_id.startswith('~openai/gpt-'):
+        raise ValueError(f'Use a Codex model ID for GPT judges instead of {model_id}')
+    codex_slug = model_id.removeprefix('openai/')
+    if codex_slug.startswith('gpt-'):
+        if effort not in (*EFFORTS, 'ultra'):
+            raise ValueError(f'Unknown reasoning setting for {model_id}: {effort!r}')
+        return Judge(model_id, codex_slug, codex_slug, effort, 'codex')
+    if effort not in EFFORTS:
+        raise ValueError(f'Unknown reasoning setting for {model_id}: {effort!r}')
+    model = resolve_model(catalog, model_id, 'default')
+    return Judge(model_id, model.slug, model.version, effort, default_effort=model.default_reasoning_level)
+
+
 def fingerprint(*values):
     data = json.dumps(values, ensure_ascii=False, sort_keys=True).encode('utf-8')
     return sha256(data).hexdigest()
@@ -242,9 +303,11 @@ def response_key(version, system_prompt, prompt, reasoning):
     return fingerprint(version, system_prompt, prompt, TOOLS, reasoning)
 
 
-def verdict_key(trial, answer, judge, *, stored_key=None):
-    return fingerprint(stored_key or trial.response_key, trial.case.prompt, answer, judge.version,
-                       judge.reasoning, JUDGE_INSTRUCTIONS, JUDGE_FORMAT)
+def verdict_key(trial, answer, judge, *, stored_key=None, provider_default=False):
+    parameters = None if provider_default else {'effort': judge.effort}
+    values = (stored_key or trial.response_key, trial.case.prompt, answer, judge.version,
+              parameters, JUDGE_INSTRUCTIONS, JUDGE_FORMAT)
+    return fingerprint(*values, 'codex') if judge.backend == 'codex' else fingerprint(*values)
 
 
 def read_cache(path):
@@ -338,7 +401,7 @@ def validate_verdict(verdict):
     return verdict
 
 
-def evaluate(prompt, answer, judge, api_key, timeout):
+def evaluate_openrouter(prompt, answer, judge, api_key, timeout):
     payload = {
         'model': judge.slug,
         'messages': [
@@ -346,11 +409,15 @@ def evaluate(prompt, answer, judge, api_key, timeout):
             {'role': 'user', 'content': json.dumps({'prompt': prompt, 'output': answer}, ensure_ascii=False)},
         ],
         'response_format': JUDGE_FORMAT,
+        'reasoning': {'effort': judge.effort},
+        'provider': {'require_parameters': True},
         'stream': False,
     }
     completion = api_json(API + '/chat/completions', api_key, timeout, payload)
     if completion.get('model') not in (judge.slug, judge.version):
         raise ValueError(f'Expected judge {judge.slug}, API returned {completion.get("model")!r}')
+    if judge.effort == 'none' and reasoning_tokens(completion) > 0:
+        raise ValueError('API reported judge reasoning tokens for a request with reasoning disabled')
     parsed = validate_verdict(json.loads(answer_text(completion)))
     verdict = {field: parsed[field] for field in VERDICT_SCHEMA['required']}
     if 'usage' in completion:
@@ -358,6 +425,58 @@ def evaluate(prompt, answer, judge, api_key, timeout):
     if 'id' in completion:
         verdict['generation_id'] = completion['id']
     return verdict
+
+
+def codex_environment():
+    api_keys = {'OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENROUTER_API_KEY'}
+    return {name: value for name, value in os.environ.items() if name not in api_keys}
+
+
+def check_codex_login(timeout):
+    try:
+        status = subprocess.run(['codex', 'login', 'status'], env=codex_environment(),
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('Codex login status timed out') from exc
+    if status.returncode or 'Logged in using ChatGPT' not in status.stdout + status.stderr:
+        raise RuntimeError('Sign in to the Codex CLI with ChatGPT to use the subscription for judging')
+
+
+def evaluate_codex(prompt, answer, judge, timeout):
+    # Keep repository instructions and unattended tools out of the grading session.
+    with TemporaryDirectory(prefix='evaluation-judge-') as folder:
+        schema = Path(folder) / 'verdict-schema.json'
+        final = Path(folder) / 'verdict.json'
+        write_json(schema, VERDICT_SCHEMA)
+        command = ['codex', 'exec', '--model', judge.slug, '--ephemeral', '--ignore-user-config',
+                   '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
+                   '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
+                   '-c', f'model_reasoning_effort="{judge.effort}"', '--json',
+                   '--output-schema', str(schema), '--output-last-message', str(final), '-']
+        grading_input = JUDGE_INSTRUCTIONS + '\n\nGrade only the supplied text, without using tools.\n\n'
+        grading_input += json.dumps({'prompt': prompt, 'output': answer}, ensure_ascii=False)
+        try:
+            completed = subprocess.run(command, cwd=folder, env=codex_environment(), input=grading_input,
+                                       capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f'Codex judge timed out after {timeout:g} seconds') from exc
+        events = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+        if completed.returncode or not final.is_file():
+            errors = [event['message'] for event in events if event.get('type') == 'error']
+            detail = errors[-1] if errors else completed.stderr.strip() or 'No final verdict'
+            raise RuntimeError(f'Codex judge failed: {detail[-2000:]}')
+        parsed = validate_verdict(read_cache(final))
+        verdict = {field: parsed[field] for field in VERDICT_SCHEMA['required']}
+        usage = next((event.get('usage') for event in reversed(events) if event.get('type') == 'turn.completed'), None)
+        if usage is not None:
+            verdict['usage'] = usage
+        return verdict
+
+
+def evaluate(prompt, answer, judge, api_key, timeout):
+    if judge.backend == 'codex':
+        return evaluate_codex(prompt, answer, judge, timeout)
+    return evaluate_openrouter(prompt, answer, judge, api_key, timeout)
 
 
 def response_path(root, key):
@@ -386,9 +505,22 @@ def matching_response(root, trial, system_prompt):
     return alternate_key, response
 
 
-def verdict_path(output, trial, response, judge, *, stored_key=None):
-    key = verdict_key(trial, response['answer'], judge, stored_key=stored_key)
+def verdict_path(output, trial, response, judge, *, stored_key=None, provider_default=False):
+    key = verdict_key(trial, response['answer'], judge, stored_key=stored_key, provider_default=provider_default)
     return output / 'verdicts' / (key + '.json')
+
+
+def matching_verdict(output, trial, saved, judge):
+    path = verdict_path(output, trial, saved.response, judge, stored_key=saved.key)
+    verdict = read_cache(path)
+    if verdict is not None:
+        return path, verdict, 'request'
+    if judge.backend == 'openrouter' and judge.effort == judge.default_effort:
+        legacy_path = verdict_path(output, trial, saved.response, judge, stored_key=saved.key, provider_default=True)
+        legacy = read_cache(legacy_path)
+        if legacy is not None and (judge.effort != 'none' or reasoning_tokens(legacy) == 0):
+            return legacy_path, legacy, 'provider-default'
+    return path, None, 'request'
 
 
 def run_missing(items, work, workers, api_key):
@@ -406,13 +538,12 @@ def run_missing(items, work, workers, api_key):
         return dict(zip(items, pool.map(attempt, items)))
 
 
-def run_evaluation(root, trials, judge, system_prompt, api_key, timeout, workers, dry_run=False):
-    output = root / 'evaluation-results'
-    unique_trials = {trial.response_key: trial for trial in trials}
+def prepare_answers(root, unique_trials, system_prompt, api_key, timeout, workers, dry_run):
     matches = {key: matching_response(root, trial, system_prompt) for key, trial in unique_trials.items()}
-    responses = {key: response for key, (_, response) in matches.items()}
-    missing_responses = [key for key, value in responses.items() if value is None]
-    print(f'{len(trials)} cases, {len(responses) - len(missing_responses)} cached responses, '
+    answers = {key: SavedAnswer(stored_key, response, cached=True)
+               for key, (stored_key, response) in matches.items() if response is not None}
+    missing_responses = [key for key in unique_trials if key not in answers]
+    print(f'{len(unique_trials)} unique cases, {len(answers)} cached responses, '
           f'{len(missing_responses)} generations needed', flush=True)
 
     def generate_and_cache(key):
@@ -422,84 +553,95 @@ def run_evaluation(root, trials, judge, system_prompt, api_key, timeout, workers
         print(f'Generated {trial.model.requested} / {trial.case.title}', flush=True)
         return response
 
-    generation_errors = {}
+    errors = {}
     if not dry_run:
         for key, (response, error) in run_missing(missing_responses, generate_and_cache, workers, api_key).items():
             if error is None:
-                responses[key] = response
+                answers[key] = SavedAnswer(key, response, cached=False)
             else:
-                generation_errors[key] = error
+                errors[key] = error
+    return answers, errors
 
-    verdict_trials = {}
-    for key, trial in unique_trials.items():
-        if responses[key] is not None:
-            path = verdict_path(output, trial, responses[key], judge, stored_key=matches[key][0])
-            verdict_trials[path] = trial
-    verdicts = {path: read_cache(path) for path in verdict_trials}
-    missing_verdicts = [path for path, value in verdicts.items() if value is None]
-    print(f'{len(verdicts) - len(missing_verdicts)} cached verdicts, '
-          f'{len(missing_verdicts) + (len(missing_responses) if dry_run else 0)} judgments needed', flush=True)
+
+def prepare_verdicts(output, unique_trials, answers, judge, api_key, timeout, workers, dry_run):
+    matches = {key: matching_verdict(output, unique_trials[key], answer, judge) for key, answer in answers.items()}
+    missing = [key for key, (_, verdict, _) in matches.items() if verdict is None]
+    pending = len(unique_trials) - len(answers) if dry_run else 0
+    print(f'{judge.requested} [{judge.effort}, {judge.backend}]: {len(matches) - len(missing)} cached verdicts, '
+          f'{len(missing) + pending} judgments needed', flush=True)
     if dry_run:
-        return []
+        return {}
 
-    def judge_and_cache(path):
-        trial = verdict_trials[path]
-        response = responses[trial.response_key]
-        verdict = evaluate(trial.case.prompt, response['answer'], judge, api_key, timeout)
+    def judge_and_cache(key):
+        trial = unique_trials[key]
+        path, _, _ = matches[key]
+        verdict = evaluate(trial.case.prompt, answers[key].response['answer'], judge, api_key, timeout)
         write_json(path, verdict)
-        print(f'Judged {trial.model.requested} / {trial.case.title}', flush=True)
+        print(f'{judge.requested} judged {trial.model.requested} / {trial.case.title}', flush=True)
         return verdict
 
-    judge_errors = {}
-    for path, (verdict, error) in run_missing(missing_verdicts, judge_and_cache, workers, api_key).items():
-        if error is None:
-            verdicts[path] = verdict
-        else:
-            judge_errors[path] = error
+    outcomes = {}
+    if missing and judge.backend == 'codex':
+        try:
+            check_codex_login(timeout)
+        except (OSError, RuntimeError) as exc:
+            outcomes = dict.fromkeys(missing, (None, str(exc)))
+    if not outcomes:
+        outcomes = run_missing(missing, judge_and_cache, workers, api_key)
+    return {
+        key: (path, *outcomes.get(key, (cached, None)), source, key not in outcomes)
+        for key, (path, cached, source) in matches.items()
+    }
 
+
+def judge_results(root, trials, answers, errors, verdicts):
     results = []
     for trial in trials:
         key = trial.response_key
         model = trial.model
         result = {'model': model.requested, 'model_version': model.version, 'topic': trial.case.title,
                   'reasoning_level': model.reasoning_label, 'reasoning': model.reasoning}
-        if key in generation_errors:
-            results.append(dict(result, status='error', stage='generation', reason=generation_errors[key]))
+        if key in errors:
+            results.append(dict(result, status='error', stage='generation', reason=errors[key]))
             continue
-        response = responses[key]
-        stored_key = matches[key][0]
+        saved = answers[key]
+        response = saved.response
         level, source = reported_reasoning(response, model)
         raw = response['raw']
         usage = raw.get('usage') or {}
-        result.update(response_file=str(response_path(root, stored_key).relative_to(root)),
-                      response_cached=key not in missing_responses,
+        result.update(response_file=str(response_path(root, saved.key).relative_to(root)),
+                      response_cached=saved.cached,
                       reasoning=response['reasoning'],
                       reasoning_level=level, reasoning_source=source,
                       response_reasoning_label=response['reasoning_label'],
                       response_provider=raw.get('provider'),
                       latency_seconds=response['latency_seconds'], response_usage=usage)
-        path = verdict_path(output, trial, response, judge, stored_key=stored_key)
-        if path in judge_errors:
-            results.append(dict(result, status='error', stage='judge', reason=judge_errors[path]))
+        path, verdict, error, source, cached = verdicts[key]
+        if error is not None:
+            results.append(dict(result, status='error', stage='judge', reason=error))
             continue
-        verdict = verdicts[path]
         status = 'pass' if verdict['pass'] and verdict['score'] >= MIN_SCORE else 'fail'
-        results.append(dict(result, status=status, verdict_cached=path not in missing_verdicts,
+        results.append(dict(result, status=status, verdict_cached=cached, judge_reasoning_source=source,
                             verdict_file=str(path.relative_to(root)), **verdict))
     return results
 
 
-def write_report(output, judge, mode, results):
-    def cell(value):
-        return str(value).replace('|', '\\|').replace('\n', ' ')
+def run_evaluation(root, trials, judges, system_prompt, api_key, timeout, workers, dry_run=False):
+    output = root / 'evaluation-results'
+    unique_trials = {trial.response_key: trial for trial in trials}
+    answers, errors = prepare_answers(root, unique_trials, system_prompt, api_key, timeout, workers, dry_run)
+    for judge in judges:
+        verdicts = prepare_verdicts(output, unique_trials, answers, judge, api_key, timeout, workers, dry_run)
+        if not dry_run:
+            yield judge, judge_results(root, trials, answers, errors, verdicts)
 
-    def number(value, precision=3):
-        return '—' if value is None else f'{value:.{precision}f}'
 
-    def total_cost(rows, field):
-        costs = [row[field]['cost'] for row in rows if (row.get(field) or {}).get('cost') is not None]
-        return sum(costs) if costs else None
+def total_cost(rows, field):
+    costs = [row[field]['cost'] for row in rows if (row.get(field) or {}).get('cost') is not None]
+    return sum(costs) if costs else None
 
+
+def summarize(results):
     grouped = {}
     for row in results:
         grouped.setdefault(row['model'], []).append(row)
@@ -516,27 +658,79 @@ def write_report(output, judge, mode, results):
             'response_cost_usd': total_cost(rows, 'response_usage'),
             'judge_cost_usd': total_cost(rows, 'usage'),
         }
-    write_json(output / 'results.json', {'judge': judge.requested, 'judge_version': judge.version,
-                                       'reasoning_mode': mode, 'min_score': MIN_SCORE,
-                                       'summary': summary, 'results': results})
+    return summary
+
+
+SUMMARY_COLUMNS = ('Model version', 'Candidate reasoning', 'Pass / judged', 'Errors', 'Mean score',
+                   'Median latency (s)', 'Responses (USD)', 'Judging (USD)')
+
+
+def number(value, precision=3):
+    return '' if value is None else f'{value:.{precision}f}'
+
+
+def summary_table(summary):
+    yield SUMMARY_COLUMNS
+    for model, row in summary.items():
+        yield (row['model_version'] or model, row['reasoning_level'] or '',
+               f"{row['passed']} / {row['judged']}", row['errors'], number(row['mean_score']),
+               number(row['median_latency_seconds']), number(row['response_cost_usd'], 6),
+               number(row['judge_cost_usd'], 6))
+
+
+def write_report(output, judge, mode, results):
+    def markdown_row(values):
+        cells = [str(value).replace('|', '\\|').replace('\n', ' ') for value in values]
+        return '| ' + ' | '.join(value or '—' for value in cells) + ' |'
+
+    summary = summarize(results)
+    write_json(output / f'{judge.report_stem}.json', {
+        'judge': judge.requested, 'judge_version': judge.version, 'judge_backend': judge.backend,
+        'judge_reasoning': judge.effort, 'candidate_reasoning_mode': mode, 'min_score': MIN_SCORE,
+        'summary': summary, 'results': results,
+    })
     lines = ['# Conversation evaluation', '',
-             f'Run mode `{mode}`. Judge `{judge.version}`. A pass requires a true verdict and a score of at least {MIN_SCORE}.', '']
+             f'Candidate reasoning mode `{mode}`. Judge `{judge.version}` via {judge.backend} with '
+             f'`{judge.effort}` reasoning. A pass requires a true verdict and a score of at least {MIN_SCORE}.', '']
+    if any(row.get('judge_reasoning_source') == 'provider-default' for row in results):
+        lines += ['Cached verdicts from provider-default requests were reused where the default matches the judge setting.', '']
     if any(row.get('reasoning_source') in ('catalog-default', 'vendor-default') for row in results):
         lines += ['Historical provider defaults use current OpenRouter and vendor documentation for the same model version.', '']
-    lines += ['| Model version | Reasoning | Pass / judged | Errors | Mean score | Median latency (s) | Responses (USD) | Judging (USD) |',
-              '| --- | --- | --- | --- | --- | --- | --- | --- |']
-    for model, row in summary.items():
-        lines.append(f"| {cell(row['model_version'] or model)} | {cell(row['reasoning_level'] or '—')} | "
-                     f"{row['passed']} / {row['judged']} | {row['errors']} | {number(row['mean_score'])} | "
-                     f"{number(row['median_latency_seconds'])} | {number(row['response_cost_usd'], 6)} | "
-                     f"{number(row['judge_cost_usd'], 6)} |")
-    lines += ['', '| Model | Reasoning | Message | Result | Score | Latency (s) | Reason |',
+    table = summary_table(summary)
+    lines += [markdown_row(next(table)), markdown_row(['---'] * len(SUMMARY_COLUMNS))]
+    lines.extend(markdown_row(values) for values in table)
+    lines += ['', '| Model | Candidate reasoning | Message | Result | Score | Latency (s) | Reason |',
               '| --- | --- | --- | --- | --- | --- | --- |']
     for row in results:
         values = (row['model'], row.get('reasoning_level', '—'), row.get('topic', '—'), row['status'],
                   number(row.get('score')), number(row.get('latency_seconds')), row['reason'])
-        lines.append('| ' + ' | '.join(map(cell, values)) + ' |')
-    write_text(output / 'results.md', '\n'.join(lines) + '\n')
+        lines.append(markdown_row(values))
+    write_text(output / f'{judge.report_stem}.md', '\n'.join(lines) + '\n')
+
+
+def write_aggregate(output, reports):
+    reports = sorted(reports, key=lambda report: report[0].requested != 'meta/muse-wonder')
+    names = [judge.requested.rsplit('/', 1)[-1] for judge, _ in reports]
+    name_counts = Counter(names)
+    labels = [f'{name}-{judge.effort}' if name == 'muse-wonder' or name_counts[name] > 1 else name
+              for name, (judge, _) in zip(names, reports)]
+    summaries = [summarize(results) for _, results in reports]
+    case_counts = Counter(row['model'] for row in reports[0][1])
+
+    data = StringIO(newline='')
+    writer = csv.writer(data)
+    writer.writerow(['model version', 'candidate reasoning', *(f'{label} pass' for label in labels), 'mean pass',
+                     *(f'{label} score' for label in labels), 'mean score'])
+    for model, first in summaries[0].items():
+        rows = [summary[model] for summary in summaries]
+        passes = [row['passed'] if row['judged'] else None for row in rows]
+        scores = [row['mean_score'] for row in rows]
+        complete = all(row['judged'] == case_counts[model] for row in rows)
+        mean_pass = number(mean(passes)).rstrip('0').rstrip('.') if complete else ''
+        mean_score = number(mean(scores)) if complete else ''
+        writer.writerow([first['model_version'] or model, first['reasoning_level'] or '',
+                         *passes, mean_pass, *(number(score) for score in scores), mean_score])
+    write_text(output / 'results.csv', data.getvalue())
 
 
 def main(argv=None, root=ROOT):
@@ -560,7 +754,7 @@ def main(argv=None, root=ROOT):
         catalog_data = (json.loads(args.catalog.read_text(encoding='utf-8')) if args.catalog
                         else api_json(API + '/models', api_key, args.timeout))
         catalog = model_catalog(catalog_data)
-        judge = resolve_model(catalog, JUDGE, 'default')
+        judges = read_judges(root / 'judges.csv', catalog)
         trials = []
         errors = []
         for model_id in model_ids:
@@ -576,16 +770,19 @@ def main(argv=None, root=ROOT):
                 key = response_key(model.version, system_prompt, case.prompt, model.reasoning)
                 trials.append(Trial(model, case, key))
         if args.dry_run:
-            run_evaluation(root, trials, judge, system_prompt, api_key, args.timeout, args.workers, dry_run=True)
+            list(run_evaluation(root, trials, judges, system_prompt, api_key, args.timeout, args.workers, dry_run=True))
             return int(bool(errors))
         output = root / 'evaluation-results'
+        reports = []
         with run_lock(output):
-            results = run_evaluation(root, trials, judge, system_prompt, api_key, args.timeout, args.workers)
-            results += errors
-            write_report(output, judge, args.reasoning, results)
-        print(f'Report saved to {output / "results.md"}')
-        return int(any(row['status'] == 'error' for row in results))
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            for judge, results in run_evaluation(root, trials, judges, system_prompt, api_key, args.timeout, args.workers):
+                results += errors
+                write_report(output, judge, args.reasoning, results)
+                reports.append((judge, results))
+            write_aggregate(output, reports)
+        print(f'Judge reports and results.csv saved to {output}')
+        return int(any(row['status'] == 'error' for _, results in reports for row in results))
+    except (OSError, RuntimeError, ValueError, KeyError, csv.Error) as exc:
         message = str(exc)
         parser.exit(1, f'Error: {message.replace(api_key, "[REDACTED]") if api_key else message}\n')
 

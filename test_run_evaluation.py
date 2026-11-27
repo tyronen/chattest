@@ -1,14 +1,18 @@
 import contextlib
+import csv
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
 
 import run_evaluation as app
+
+WONDER = 'meta/muse-wonder'
 
 
 class EvaluationTests(unittest.TestCase):
@@ -71,18 +75,19 @@ class EvaluationTests(unittest.TestCase):
         self.assertGreaterEqual(result['latency_seconds'], 0)
 
     def test_judge_receives_only_answer_prompt_and_rubric(self):
-        judge = app.Model(app.JUDGE, app.JUDGE, 'meta/muse-wonder-v1', 'provider-default')
+        judge = app.Judge(WONDER, WONDER, 'meta/muse-wonder-v1', 'medium')
         verdict = {'pass': True, 'score': 0.8, 'reason': 'Develops the thought.'}
-        response = {'model': app.JUDGE, 'id': 'judge-generation', 'usage': {'cost': 0.012},
+        response = {'model': WONDER, 'id': 'judge-generation', 'usage': {'cost': 0.012},
                     'choices': [{'message': {'content': json.dumps(verdict)}}]}
         with patch.object(app, 'urlopen', return_value=io.BytesIO(json.dumps(response).encode())) as call:
             result = app.evaluate('user prompt', 'saved answer', judge, 'key', 10)
         payload = json.loads(call.call_args.args[0].data)
-        self.assertEqual(payload['model'], app.JUDGE)
+        self.assertEqual(payload['model'], WONDER)
         self.assertIn(app.RUBRIC, payload['messages'][0]['content'])
         self.assertEqual(json.loads(payload['messages'][1]['content']),
                          {'prompt': 'user prompt', 'output': 'saved answer'})
         self.assertEqual(payload['response_format']['type'], 'json_schema')
+        self.assertEqual(payload['reasoning'], {'effort': 'medium'})
         self.assertEqual(result, dict(verdict, generation_id='judge-generation', usage={'cost': 0.012}))
 
     def test_invalid_responses_and_verdicts(self):
@@ -119,11 +124,11 @@ class EvaluationTests(unittest.TestCase):
         catalog = app.model_catalog({'data': [
             {'id': 'lab/model', 'canonical_slug': 'lab/model-v1',
              'reasoning': {'mandatory': True, 'supported_efforts': ['high', 'low'], 'default_effort': 'low'}},
-            {'id': app.JUDGE},
+            {'id': WONDER, 'reasoning': {'default_effort': 'medium'}},
         ]})
         case = app.Case('Case', 'Prompt')
         model = app.resolve_model(catalog, 'lab/model', 'lowest')
-        judge = app.resolve_model(catalog, app.JUDGE, 'default')
+        judge = app.resolve_judge(catalog, WONDER, 'medium')
         default_key = app.response_key(model.version, 'System', case.prompt, None)
         lowest_key = app.response_key(model.version, 'System', case.prompt, {'effort': 'low'})
         response = {'answer': 'Saved answer', 'raw': {}, 'model_version': model.version,
@@ -136,13 +141,14 @@ class EvaluationTests(unittest.TestCase):
             legacy_trial = app.Trial(model, case, default_key)
             current_trial = app.Trial(model, case, lowest_key)
             answer_path = app.response_path(root, default_key)
-            verdict_path = app.verdict_path(output, legacy_trial, response, judge)
+            verdict_path = app.verdict_path(output, legacy_trial, response, judge, provider_default=True)
             app.write_json(answer_path, response)
             app.write_json(verdict_path, verdict)
-            rows = app.run_evaluation(root, [current_trial], judge, 'System', 'key', 10, 1)
+            (_, rows), = app.run_evaluation(root, [current_trial], [judge], 'System', 'key', 10, 1)
             self.assertTrue(rows[0]['response_cached'] and rows[0]['verdict_cached'])
             self.assertEqual(rows[0]['reasoning_level'], 'low')
             self.assertEqual(rows[0]['reasoning_source'], 'catalog-default')
+            self.assertEqual(rows[0]['judge_reasoning_source'], 'provider-default')
             self.assertIsNone(rows[0]['reasoning'])
             self.assertEqual(root / rows[0]['response_file'], answer_path)
             self.assertEqual(root / rows[0]['verdict_file'], verdict_path)
@@ -168,13 +174,100 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(app.matching_response(root, trial, 'System'), (default_key, response))
             self.assertEqual(app.reported_reasoning(response, model), ('off', 'catalog-default'))
 
+    def test_cached_candidates_and_wonder_with_new_codex_and_kimi_reports(self):
+        kimi = 'moonshotai/kimi-k3.1-pro'
+        catalog = {'data': [
+            {'id': 'lab/model', 'canonical_slug': 'lab/model-v1'},
+            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1', 'reasoning': {'default_effort': 'medium'}},
+            {'id': kimi, 'reasoning': {'default_effort': 'max'}},
+        ]}
+        calls = []
+
+        def api(url, key, timeout, payload=None):
+            if url.endswith('/models'):
+                return catalog
+            self.assertEqual(payload['model'], kimi)
+            self.assertEqual(payload['reasoning'], {'effort': 'none'})
+            calls.append('kimi')
+            verdict = json.dumps({'pass': False, 'score': 0.30, 'reason': 'Kimi verdict'})
+            return {'model': kimi, 'choices': [{'message': {'content': verdict}}], 'usage': {'cost': 0.004}}
+
+        def codex(command, **kwargs):
+            self.assertNotIn('OPENROUTER_API_KEY', kwargs['env'])
+            self.assertNotIn('OPENAI_API_KEY', kwargs['env'])
+            self.assertNotIn('CODEX_API_KEY', kwargs['env'])
+            if command[1] == 'login':
+                self.assertEqual(command, ['codex', 'login', 'status'])
+                calls.append('login')
+                return subprocess.CompletedProcess(command, 0, 'Logged in using ChatGPT', '')
+            self.assertEqual(command[command.index('--model') + 1], 'gpt-6.2-sol')
+            self.assertIn('model_reasoning_effort="low"', command)
+            self.assertIn('read-only', command)
+            self.assertIn(app.RUBRIC, kwargs['input'])
+            self.assertIn('"output": "Cached answer"', kwargs['input'])
+            schema = Path(command[command.index('--output-schema') + 1])
+            self.assertEqual(json.loads(schema.read_text()), app.VERDICT_SCHEMA)
+            final = Path(command[command.index('--output-last-message') + 1])
+            final.write_text(json.dumps({'pass': True, 'score': 0.60, 'reason': 'Sol verdict'}))
+            calls.append('sol')
+            events = json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 100, 'output_tokens': 20}})
+            return subprocess.CompletedProcess(command, 0, events + '\n', '')
+
+        with TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                patch.dict(os.environ, OPENROUTER_API_KEY='router-key', OPENAI_API_KEY='api-key', CODEX_API_KEY='codex-key'), \
+                patch.object(app, 'api_json', side_effect=api), patch.object(app.subprocess, 'run', side_effect=codex):
+            root = Path(folder)
+            output = root / 'evaluation-results'
+            (root / 'models.txt').write_text('lab/model\n')
+            (root / 'system-prompt.md').write_text('System')
+            (root / 'user-messages.md').write_text('# Case\nPrompt\n')
+            (root / 'judges.csv').write_text(f'model,reasoning\ngpt-6.2-sol,low\n{WONDER},medium\n{kimi},none\n')
+            models = app.model_catalog(catalog)
+            model = app.resolve_model(models, 'lab/model', 'lowest')
+            judge = app.resolve_judge(models, WONDER, 'medium')
+            response_key = app.response_key(model.version, 'System', 'Prompt', None)
+            trial = app.Trial(model, app.Case('Case', 'Prompt'), response_key)
+            response = {'answer': 'Cached answer', 'raw': {'usage': {'cost': 0.012}},
+                        'reasoning': None, 'reasoning_label': model.reasoning_label, 'latency_seconds': 1.2}
+            legacy = app.verdict_path(output, trial, response, judge, provider_default=True)
+            app.write_json(app.response_path(root, response_key), response)
+            app.write_json(legacy, {'pass': True, 'score': 0.90, 'reason': 'Wonder verdict', 'usage': {'cost': 0.02}})
+
+            self.assertEqual(app.main(['--dry-run'], root), 0)
+            self.assertEqual(calls, [])
+            self.assertEqual(app.main([], root), 0)
+            self.assertEqual(calls, ['login', 'sol', 'kimi'])
+            for prefix, backend, effort, cached in (
+                ('gpt-6.2-sol-low', 'codex', 'low', False),
+                ('meta-muse-wonder-medium', 'openrouter', 'medium', True),
+                ('moonshotai-kimi-k3.1-pro-none', 'openrouter', 'none', False),
+            ):
+                result = json.loads((output / f'results-{prefix}.json').read_text())
+                self.assertEqual(result['candidate_reasoning_mode'], 'lowest')
+                self.assertEqual(result['judge_reasoning'], effort)
+                self.assertEqual(result['judge_backend'], backend)
+                self.assertEqual(result['results'][0]['verdict_cached'], cached)
+                self.assertTrue(result['results'][0]['response_cached'])
+                self.assertIn(f'`{effort}` reasoning', (output / f'results-{prefix}.md').read_text())
+            with (output / 'results.csv').open(newline='') as file:
+                self.assertEqual(list(csv.reader(file)), [
+                    ['model version', 'candidate reasoning', 'muse-wonder-medium pass', 'gpt-6.2-sol pass',
+                     'kimi-k3.1-pro pass', 'mean pass', 'muse-wonder-medium score', 'gpt-6.2-sol score',
+                     'kimi-k3.1-pro score', 'mean score'],
+                    ['lab/model-v1', 'fixed (no reasoning control)', '1', '1', '0', '0.667',
+                     '0.900', '0.600', '0.300', '0.600'],
+                ])
+            calls.clear()
+            self.assertEqual(app.main([], root), 0)
+            self.assertEqual(calls, [])
+
     def test_cli_cache_tracks_answer_reasoning_version_and_judge_independently(self):
         catalog = {'data': [
             {'id': '~lab/latest', 'alias_target': {'slug': 'lab/first'}},
             {'id': 'lab/first', 'canonical_slug': 'lab/first-v1',
              'reasoning': {'mandatory': True, 'supported_efforts': ['high', 'low']}},
             {'id': 'lab/second', 'canonical_slug': 'lab/second-v1'},
-            {'id': app.JUDGE, 'canonical_slug': 'meta/muse-wonder-v1'},
+            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1'},
         ]}
         calls = []
         fail_judge = {('two', 'lab/first')}
@@ -183,7 +276,7 @@ class EvaluationTests(unittest.TestCase):
             if url.endswith('/models'):
                 return catalog
             model = payload['model']
-            if model == app.JUDGE:
+            if model == WONDER:
                 data = json.loads(payload['messages'][1]['content'])
                 answer = data['output']
                 calls.append(('judge', answer))
@@ -204,10 +297,11 @@ class EvaluationTests(unittest.TestCase):
                 patch.dict(os.environ, OPENROUTER_API_KEY='key'), patch.object(app, 'api_json', side_effect=api):
             root = Path(folder)
             (root / 'models.txt').write_text('~lab/latest\nlab/second\n~lab/latest\n')
+            (root / 'judges.csv').write_text(f'model,reasoning\n{WONDER},medium\n')
             (root / 'system-prompt.md').write_text('system')
             user_messages = root / 'user-messages.md'
             user_messages.write_text('# First\none\n# Second\ntwo\n')
-            results_path = root / 'evaluation-results' / 'results.json'
+            results_path = root / 'evaluation-results' / 'results-meta-muse-wonder-medium.json'
 
             self.assertEqual(app.main(['--dry-run'], root), 0)
             self.assertEqual(calls, [])
