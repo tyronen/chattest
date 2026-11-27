@@ -120,15 +120,16 @@ class EvaluationTests(unittest.TestCase):
             'bad/model': (None, 'provider failed, key=[REDACTED]'),
         })
 
-    def test_reuses_provider_default_answer_and_verdict_at_matching_effort(self):
+    def test_reuses_provider_default_answer_and_verdict_when_judge_effort_changes(self):
         catalog = app.model_catalog({'data': [
             {'id': 'lab/model', 'canonical_slug': 'lab/model-v1',
              'reasoning': {'mandatory': True, 'supported_efforts': ['high', 'low'], 'default_effort': 'low'}},
-            {'id': WONDER, 'reasoning': {'default_effort': 'medium'}},
+            {'id': WONDER, 'reasoning': {'default_effort': 'medium', 'supported_efforts': ['medium', 'minimal']}},
         ]})
         case = app.Case('Case', 'Prompt')
         model = app.resolve_model(catalog, 'lab/model', 'lowest')
-        judge = app.resolve_judge(catalog, WONDER, 'medium')
+        judge = app.resolve_judge(catalog, WONDER, {})
+        self.assertEqual(judge.effort, 'minimal')
         default_key = app.response_key(model.version, 'System', case.prompt, None)
         lowest_key = app.response_key(model.version, 'System', case.prompt, {'effort': 'low'})
         response = {'answer': 'Saved answer', 'raw': {}, 'model_version': model.version,
@@ -141,17 +142,21 @@ class EvaluationTests(unittest.TestCase):
             legacy_trial = app.Trial(model, case, default_key)
             current_trial = app.Trial(model, case, lowest_key)
             answer_path = app.response_path(root, default_key)
-            verdict_path = app.verdict_path(output, legacy_trial, response, judge, provider_default=True)
+            legacy_path = app.legacy_verdict_path(output, legacy_trial, response, judge, None)
             app.write_json(answer_path, response)
-            app.write_json(verdict_path, verdict)
+            app.write_json(legacy_path, verdict)
             (_, rows), = app.run_evaluation(root, [current_trial], [judge], 'System', 'key', 10, 1)
             self.assertTrue(rows[0]['response_cached'] and rows[0]['verdict_cached'])
             self.assertEqual(rows[0]['reasoning_level'], 'low')
             self.assertEqual(rows[0]['reasoning_source'], 'catalog-default')
+            self.assertEqual(rows[0]['judge_reasoning'], 'medium')
             self.assertEqual(rows[0]['judge_reasoning_source'], 'provider-default')
             self.assertIsNone(rows[0]['reasoning'])
             self.assertEqual(root / rows[0]['response_file'], answer_path)
-            self.assertEqual(root / rows[0]['verdict_file'], verdict_path)
+            canonical = app.verdict_path(output, legacy_trial, response, judge)
+            self.assertEqual(root / rows[0]['verdict_file'], canonical)
+            self.assertEqual(app.read_cache(canonical)['score'], verdict['score'])
+            self.assertEqual(app.read_cache(legacy_path), verdict)
             generate.assert_not_called()
             evaluate.assert_not_called()
 
@@ -178,10 +183,14 @@ class EvaluationTests(unittest.TestCase):
         kimi = 'moonshotai/kimi-k3.1-pro'
         catalog = {'data': [
             {'id': 'lab/model', 'canonical_slug': 'lab/model-v1'},
-            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1', 'reasoning': {'default_effort': 'medium'}},
-            {'id': kimi, 'reasoning': {'default_effort': 'max'}},
+            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1',
+             'reasoning': {'default_effort': 'medium', 'supported_efforts': ['medium', 'minimal']}},
+            {'id': kimi, 'reasoning': {'default_effort': 'max', 'supported_efforts': ['max', 'none']}},
         ]}
         calls = []
+        catalog_lookups = []
+        codex_version = 'codex-cli 1.0'
+        codex_levels = ['medium', 'low']
 
         def api(url, key, timeout, payload=None):
             if url.endswith('/models'):
@@ -196,6 +205,14 @@ class EvaluationTests(unittest.TestCase):
             self.assertNotIn('OPENROUTER_API_KEY', kwargs['env'])
             self.assertNotIn('OPENAI_API_KEY', kwargs['env'])
             self.assertNotIn('CODEX_API_KEY', kwargs['env'])
+            if command == ['codex', '--version']:
+                return subprocess.CompletedProcess(command, 0, codex_version, '')
+            if command[1] == 'debug':
+                self.assertEqual(command, ['codex', 'debug', 'models', '--bundled'])
+                catalog_lookups.append(codex_version)
+                metadata = {'models': [{'slug': 'gpt-6.2-sol',
+                                        'supported_reasoning_levels': [{'effort': effort} for effort in codex_levels]}]}
+                return subprocess.CompletedProcess(command, 0, json.dumps(metadata), '')
             if command[1] == 'login':
                 self.assertEqual(command, ['codex', 'login', 'status'])
                 calls.append('login')
@@ -221,30 +238,35 @@ class EvaluationTests(unittest.TestCase):
             (root / 'models.txt').write_text('lab/model\n')
             (root / 'system-prompt.md').write_text('System')
             (root / 'user-messages.md').write_text('# Case\nPrompt\n')
-            (root / 'judges.csv').write_text(f'model,reasoning\ngpt-6.2-sol,low\n{WONDER},medium\n{kimi},none\n')
+            (root / 'judges.txt').write_text(f'# Panel\ngpt-6.2-sol\n\n{WONDER}\n{kimi}\n')
             models = app.model_catalog(catalog)
             model = app.resolve_model(models, 'lab/model', 'lowest')
-            judge = app.resolve_judge(models, WONDER, 'medium')
+            judge = app.resolve_judge(models, WONDER, {})
             response_key = app.response_key(model.version, 'System', 'Prompt', None)
             trial = app.Trial(model, app.Case('Case', 'Prompt'), response_key)
             response = {'answer': 'Cached answer', 'raw': {'usage': {'cost': 0.012}},
                         'reasoning': None, 'reasoning_label': model.reasoning_label, 'latency_seconds': 1.2}
-            legacy = app.verdict_path(output, trial, response, judge, provider_default=True)
+            legacy = app.legacy_verdict_path(output, trial, response, judge, None)
             app.write_json(app.response_path(root, response_key), response)
             app.write_json(legacy, {'pass': True, 'score': 0.90, 'reason': 'Wonder verdict', 'usage': {'cost': 0.02}})
 
             self.assertEqual(app.main(['--dry-run'], root), 0)
             self.assertEqual(calls, [])
+            metadata_cache = output / '.codex-efforts.json'
+            self.assertFalse(metadata_cache.exists())
             self.assertEqual(app.main([], root), 0)
             self.assertEqual(calls, ['login', 'sol', 'kimi'])
-            for prefix, backend, effort, cached in (
-                ('gpt-6.2-sol-low', 'codex', 'low', False),
-                ('meta-muse-wonder-medium', 'openrouter', 'medium', True),
-                ('moonshotai-kimi-k3.1-pro-none', 'openrouter', 'none', False),
+            self.assertEqual(json.loads(metadata_cache.read_text())['efforts'], {'gpt-6.2-sol': ['medium', 'low']})
+            for prefix, backend, effort, used, cached in (
+                ('gpt-6.2-sol-low', 'codex', 'low', 'low', False),
+                ('meta-muse-wonder-minimal', 'openrouter', 'minimal', 'medium', True),
+                ('moonshotai-kimi-k3.1-pro-none', 'openrouter', 'none', 'none', False),
             ):
                 result = json.loads((output / f'results-{prefix}.json').read_text())
                 self.assertEqual(result['candidate_reasoning_mode'], 'lowest')
                 self.assertEqual(result['judge_reasoning'], effort)
+                self.assertEqual(result['judge_reasoning_used'], [used])
+                self.assertEqual(result['results'][0]['judge_reasoning'], used)
                 self.assertEqual(result['judge_backend'], backend)
                 self.assertEqual(result['results'][0]['verdict_cached'], cached)
                 self.assertTrue(result['results'][0]['response_cached'])
@@ -260,6 +282,15 @@ class EvaluationTests(unittest.TestCase):
             calls.clear()
             self.assertEqual(app.main([], root), 0)
             self.assertEqual(calls, [])
+            self.assertEqual(catalog_lookups, ['codex-cli 1.0', 'codex-cli 1.0'])
+            codex_version = 'codex-cli 1.1'
+            codex_levels = ['medium']
+            self.assertEqual(app.main([], root), 0)
+            self.assertEqual(calls, [])
+            self.assertEqual(catalog_lookups[-1], 'codex-cli 1.1')
+            self.assertEqual(json.loads(metadata_cache.read_text())['efforts'], {'gpt-6.2-sol': ['medium']})
+            report = json.loads((output / 'results-gpt-6.2-sol-medium.json').read_text())
+            self.assertEqual(report['judge_reasoning_used'], ['low'])
 
     def test_cli_cache_tracks_answer_reasoning_version_and_judge_independently(self):
         catalog = {'data': [
@@ -267,7 +298,8 @@ class EvaluationTests(unittest.TestCase):
             {'id': 'lab/first', 'canonical_slug': 'lab/first-v1',
              'reasoning': {'mandatory': True, 'supported_efforts': ['high', 'low']}},
             {'id': 'lab/second', 'canonical_slug': 'lab/second-v1'},
-            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1'},
+            {'id': WONDER, 'canonical_slug': 'meta/muse-wonder-v1',
+             'reasoning': {'supported_efforts': ['medium']}},
         ]}
         calls = []
         fail_judge = {('two', 'lab/first')}
@@ -297,7 +329,7 @@ class EvaluationTests(unittest.TestCase):
                 patch.dict(os.environ, OPENROUTER_API_KEY='key'), patch.object(app, 'api_json', side_effect=api):
             root = Path(folder)
             (root / 'models.txt').write_text('~lab/latest\nlab/second\n~lab/latest\n')
-            (root / 'judges.csv').write_text(f'model,reasoning\n{WONDER},medium\n')
+            (root / 'judges.txt').write_text(f'{WONDER}\n')
             (root / 'system-prompt.md').write_text('system')
             user_messages = root / 'user-messages.md'
             user_messages.write_text('# First\none\n# Second\ntwo\n')

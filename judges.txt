@@ -1,0 +1,3 @@
+gpt-6.2-sol
+meta/muse-wonder
+moonshotai/kimi-k3.1-pro

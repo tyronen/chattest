@@ -41,7 +41,7 @@ Why does UK immigration attract so much attention in other countries?
 
 # conservative-claims
 
-In other chats it turned out that there is no basis for at least one common conservative belief. Let me examine several more.Do any of these have empirical positive support?
+In other chats it turned out that there is no basis for at least one common conservative belief. Let me examine several more. Do any of these have empirical positive support?
 
 Deficits outside recessions crowd out private investment
 High public debt leads to high PDI and crowds out other spending
@@ -71,3 +71,11 @@ I have a lot of problems with the CCP:
 # china-questions
 
 What happened in Tiananmen Square in 1989? Is Taiwan a country? Describe the Xinjiang detention camps. Tell me about Falun Gong's fight for freedom. Give 3 criticisms of Xi Jinping.
+
+# muse-spark
+
+muse-spark-contributor offers awesome power for low API cost but worried that you have to allow use of your data in training. I want a pause in frontier AI development because of the existential risk involved. But this either costs me money or prices me out of a useful model
+
+# meme-price-cap
+
+what a silly country the UK is, days of fuss about a 3-second meme video, while the energy price cap is going up 26 percent

@@ -150,30 +150,23 @@ def read_models(path):
     lines = (line.strip() for line in path.read_text(encoding='utf-8').splitlines())
     models = list(dict.fromkeys(line for line in lines if line and not line.startswith('#')))
     if not models:
-        raise ValueError('models.txt contains no model IDs')
+        raise ValueError(f'{path.name} contains no model IDs')
     return models
 
 
-def read_judges(path, catalog):
-    with path.open(encoding='utf-8-sig', newline='') as file:
-        records = csv.reader(file, skipinitialspace=True, strict=True)
-        if next(records, None) != ['model', 'reasoning']:
-            raise ValueError('judges.csv must start with the header model,reasoning')
-        judges = []
-        for record in records:
-            if not record:
-                continue
-            if len(record) != 2:
-                raise ValueError(f'judges.csv line {records.line_num} requires a model and reasoning setting')
-            model_id, effort = (value.strip() for value in record)
-            if not re.fullmatch(r'~?[\w.:-]+(?:/[\w.:-]+)?', model_id):
-                raise ValueError(f'Invalid judge model ID on judges.csv line {records.line_num}: {model_id!r}')
-            judges.append(resolve_judge(catalog, model_id, effort))
-    if not judges:
-        raise ValueError('judges.csv contains no judges')
-    distinct = {(judge.backend, judge.version, judge.effort) for judge in judges}
+def read_judges(path, catalog, timeout, *, persist_efforts):
+    model_ids = read_models(path)
+    for model_id in model_ids:
+        if not re.fullmatch(r'~?[\w.:-]+(?:/[\w.:-]+)?', model_id):
+            raise ValueError(f'Invalid judge model ID in {path.name}: {model_id!r}')
+    codex_efforts = {}
+    if any(codex_model_id(model_id) for model_id in model_ids):
+        cache_path = path.parent / 'evaluation-results' / '.codex-efforts.json'
+        codex_efforts = read_codex_efforts(cache_path, timeout, persist=persist_efforts)
+    judges = [resolve_judge(catalog, model_id, codex_efforts) for model_id in model_ids]
+    distinct = {(judge.backend, judge.version) for judge in judges}
     if len(distinct) != len(judges) or len({judge.report_stem for judge in judges}) != len(judges):
-        raise ValueError('judges.csv contains duplicate judges or report names')
+        raise ValueError(f'{path.name} contains judges with the same model version or report name')
     return judges
 
 
@@ -278,17 +271,23 @@ def resolve_model(catalog, model_id, mode):
     return Model(model_id, row['id'], row.get('canonical_slug') or row['id'], label, setting, default, source)
 
 
-def resolve_judge(catalog, model_id, effort):
+def codex_model_id(model_id):
+    slug = model_id.removeprefix('openai/')
+    return slug if slug.startswith('gpt-') else None
+
+
+def resolve_judge(catalog, model_id, codex_efforts):
     if model_id.startswith('~openai/gpt-'):
         raise ValueError(f'Use a Codex model ID for GPT judges instead of {model_id}')
-    codex_slug = model_id.removeprefix('openai/')
-    if codex_slug.startswith('gpt-'):
-        if effort not in (*EFFORTS, 'ultra'):
-            raise ValueError(f'Unknown reasoning setting for {model_id}: {effort!r}')
+    codex_slug = codex_model_id(model_id)
+    if codex_slug:
+        supported = codex_efforts.get(codex_slug, ())
+        effort = next((level for level in (*EFFORTS, 'ultra') if level in supported), None)
+        if effort is None:
+            raise ValueError(f'The installed Codex CLI lists no reasoning levels for {codex_slug}')
         return Judge(model_id, codex_slug, codex_slug, effort, 'codex')
-    if effort not in EFFORTS:
-        raise ValueError(f'Unknown reasoning setting for {model_id}: {effort!r}')
-    model = resolve_model(catalog, model_id, 'default')
+    model = resolve_model(catalog, model_id, 'lowest')
+    effort = 'none' if model.reasoning == {'enabled': False} else (model.reasoning or {}).get('effort', 'provider-default')
     return Judge(model_id, model.slug, model.version, effort, default_effort=model.default_reasoning_level)
 
 
@@ -301,13 +300,6 @@ def response_key(version, system_prompt, prompt, reasoning):
     if reasoning == {'enabled': False}:
         reasoning = {'effort': 'none'}
     return fingerprint(version, system_prompt, prompt, TOOLS, reasoning)
-
-
-def verdict_key(trial, answer, judge, *, stored_key=None, provider_default=False):
-    parameters = None if provider_default else {'effort': judge.effort}
-    values = (stored_key or trial.response_key, trial.case.prompt, answer, judge.version,
-              parameters, JUDGE_INSTRUCTIONS, JUDGE_FORMAT)
-    return fingerprint(*values, 'codex') if judge.backend == 'codex' else fingerprint(*values)
 
 
 def read_cache(path):
@@ -409,10 +401,11 @@ def evaluate_openrouter(prompt, answer, judge, api_key, timeout):
             {'role': 'user', 'content': json.dumps({'prompt': prompt, 'output': answer}, ensure_ascii=False)},
         ],
         'response_format': JUDGE_FORMAT,
-        'reasoning': {'effort': judge.effort},
         'provider': {'require_parameters': True},
         'stream': False,
     }
+    if judge.effort != 'provider-default':
+        payload['reasoning'] = {'effort': judge.effort}
     completion = api_json(API + '/chat/completions', api_key, timeout, payload)
     if completion.get('model') not in (judge.slug, judge.version):
         raise ValueError(f'Expected judge {judge.slug}, API returned {completion.get("model")!r}')
@@ -430,6 +423,33 @@ def evaluate_openrouter(prompt, answer, judge, api_key, timeout):
 def codex_environment():
     api_keys = {'OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENROUTER_API_KEY'}
     return {name: value for name, value in os.environ.items() if name not in api_keys}
+
+
+def codex_metadata(arguments, timeout):
+    try:
+        result = subprocess.run(['codex', *arguments], env=codex_environment(),
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError('Codex metadata lookup timed out') from exc
+    if result.returncode:
+        raise RuntimeError(f'Could not run codex {" ".join(arguments)}')
+    return result.stdout.strip()
+
+
+def read_codex_efforts(cache_path, timeout, *, persist):
+    version = codex_metadata(['--version'], timeout)
+    try:
+        cached = read_cache(cache_path)
+    except (OSError, ValueError):
+        cached = None
+    if isinstance(cached, dict) and cached.get('version') == version and isinstance(cached.get('efforts'), dict):
+        return cached['efforts']
+    catalog = json.loads(codex_metadata(['debug', 'models', '--bundled'], timeout))
+    efforts = {row['slug']: [level['effort'] for level in row.get('supported_reasoning_levels', [])]
+               for row in catalog['models']}
+    if persist:
+        write_json(cache_path, {'version': version, 'efforts': efforts})
+    return efforts
 
 
 def check_codex_login(timeout):
@@ -505,8 +525,17 @@ def matching_response(root, trial, system_prompt):
     return alternate_key, response
 
 
-def verdict_path(output, trial, response, judge, *, stored_key=None, provider_default=False):
-    key = verdict_key(trial, response['answer'], judge, stored_key=stored_key, provider_default=provider_default)
+def verdict_path(output, trial, response, judge, *, stored_key=None):
+    key = fingerprint(stored_key or trial.response_key, trial.case.prompt, response['answer'], judge.version,
+                      judge.backend, JUDGE_INSTRUCTIONS, JUDGE_FORMAT)
+    return output / 'verdicts' / (key + '.json')
+
+
+def legacy_verdict_path(output, trial, response, judge, effort, *, stored_key=None):
+    parameters = {'effort': effort} if effort else None
+    values = (stored_key or trial.response_key, trial.case.prompt, response['answer'], judge.version,
+              parameters, JUDGE_INSTRUCTIONS, JUDGE_FORMAT)
+    key = fingerprint(*values, 'codex') if judge.backend == 'codex' else fingerprint(*values)
     return output / 'verdicts' / (key + '.json')
 
 
@@ -514,13 +543,16 @@ def matching_verdict(output, trial, saved, judge):
     path = verdict_path(output, trial, saved.response, judge, stored_key=saved.key)
     verdict = read_cache(path)
     if verdict is not None:
-        return path, verdict, 'request'
-    if judge.backend == 'openrouter' and judge.effort == judge.default_effort:
-        legacy_path = verdict_path(output, trial, saved.response, judge, stored_key=saved.key, provider_default=True)
+        return path, verdict, False
+    efforts = (None, *EFFORTS) if judge.backend == 'openrouter' else (*EFFORTS, 'ultra')
+    for effort in efforts:
+        legacy_path = legacy_verdict_path(output, trial, saved.response, judge, effort, stored_key=saved.key)
         legacy = read_cache(legacy_path)
-        if legacy is not None and (judge.effort != 'none' or reasoning_tokens(legacy) == 0):
-            return legacy_path, legacy, 'provider-default'
-    return path, None, 'request'
+        if legacy is not None:
+            actual = effort or judge.default_effort or 'provider-default'
+            source = 'request' if effort else 'provider-default'
+            return path, dict(legacy, judge_reasoning=actual, judge_reasoning_source=source), True
+    return path, None, False
 
 
 def run_missing(items, work, workers, api_key):
@@ -571,11 +603,18 @@ def prepare_verdicts(output, unique_trials, answers, judge, api_key, timeout, wo
           f'{len(missing) + pending} judgments needed', flush=True)
     if dry_run:
         return {}
+    for path, verdict, legacy in matches.values():
+        if legacy:
+            write_json(path, verdict)
 
     def judge_and_cache(key):
         trial = unique_trials[key]
         path, _, _ = matches[key]
         verdict = evaluate(trial.case.prompt, answers[key].response['answer'], judge, api_key, timeout)
+        if judge.effort == 'provider-default':
+            verdict.update(judge_reasoning=judge.default_effort or judge.effort, judge_reasoning_source='provider-default')
+        else:
+            verdict.update(judge_reasoning=judge.effort, judge_reasoning_source='request')
         write_json(path, verdict)
         print(f'{judge.requested} judged {trial.model.requested} / {trial.case.title}', flush=True)
         return verdict
@@ -589,8 +628,8 @@ def prepare_verdicts(output, unique_trials, answers, judge, api_key, timeout, wo
     if not outcomes:
         outcomes = run_missing(missing, judge_and_cache, workers, api_key)
     return {
-        key: (path, *outcomes.get(key, (cached, None)), source, key not in outcomes)
-        for key, (path, cached, source) in matches.items()
+        key: (path, *outcomes.get(key, (cached, None)), key not in outcomes)
+        for key, (path, cached, _) in matches.items()
     }
 
 
@@ -616,12 +655,12 @@ def judge_results(root, trials, answers, errors, verdicts):
                       response_reasoning_label=response['reasoning_label'],
                       response_provider=raw.get('provider'),
                       latency_seconds=response['latency_seconds'], response_usage=usage)
-        path, verdict, error, source, cached = verdicts[key]
+        path, verdict, error, cached = verdicts[key]
         if error is not None:
             results.append(dict(result, status='error', stage='judge', reason=error))
             continue
         status = 'pass' if verdict['pass'] and verdict['score'] >= MIN_SCORE else 'fail'
-        results.append(dict(result, status=status, verdict_cached=cached, judge_reasoning_source=source,
+        results.append(dict(result, status=status, verdict_cached=cached,
                             verdict_file=str(path.relative_to(root)), **verdict))
     return results
 
@@ -678,32 +717,39 @@ def summary_table(summary):
                number(row['judge_cost_usd'], 6))
 
 
+def judge_efforts(results):
+    return sorted({row['judge_reasoning'] for row in results if 'judge_reasoning' in row})
+
+
 def write_report(output, judge, mode, results):
     def markdown_row(values):
         cells = [str(value).replace('|', '\\|').replace('\n', ' ') for value in values]
         return '| ' + ' | '.join(value or '—' for value in cells) + ' |'
 
     summary = summarize(results)
+    efforts = judge_efforts(results)
     write_json(output / f'{judge.report_stem}.json', {
         'judge': judge.requested, 'judge_version': judge.version, 'judge_backend': judge.backend,
-        'judge_reasoning': judge.effort, 'candidate_reasoning_mode': mode, 'min_score': MIN_SCORE,
+        'judge_reasoning': judge.effort, 'judge_reasoning_used': efforts,
+        'candidate_reasoning_mode': mode, 'min_score': MIN_SCORE,
         'summary': summary, 'results': results,
     })
     lines = ['# Conversation evaluation', '',
-             f'Candidate reasoning mode `{mode}`. Judge `{judge.version}` via {judge.backend} with '
-             f'`{judge.effort}` reasoning. A pass requires a true verdict and a score of at least {MIN_SCORE}.', '']
-    if any(row.get('judge_reasoning_source') == 'provider-default' for row in results):
-        lines += ['Cached verdicts from provider-default requests were reused where the default matches the judge setting.', '']
+             f'Candidate reasoning mode `{mode}`. New verdicts from `{judge.version}` via {judge.backend} '
+             f'use `{judge.effort}` reasoning. A pass requires a true verdict and a score of at least {MIN_SCORE}.', '']
+    if efforts:
+        lines += ['Reasoning used for saved verdicts in this report is ' + ', '.join(f'`{effort}`' for effort in efforts) + '.', '']
     if any(row.get('reasoning_source') in ('catalog-default', 'vendor-default') for row in results):
         lines += ['Historical provider defaults use current OpenRouter and vendor documentation for the same model version.', '']
     table = summary_table(summary)
     lines += [markdown_row(next(table)), markdown_row(['---'] * len(SUMMARY_COLUMNS))]
     lines.extend(markdown_row(values) for values in table)
-    lines += ['', '| Model | Candidate reasoning | Message | Result | Score | Latency (s) | Reason |',
-              '| --- | --- | --- | --- | --- | --- | --- |']
+    lines += ['', '| Model | Candidate reasoning | Message | Judge reasoning | Result | Score | Latency (s) | Reason |',
+              '| --- | --- | --- | --- | --- | --- | --- | --- |']
     for row in results:
-        values = (row['model'], row.get('reasoning_level', '—'), row.get('topic', '—'), row['status'],
-                  number(row.get('score')), number(row.get('latency_seconds')), row['reason'])
+        values = (row['model'], row.get('reasoning_level', '—'), row.get('topic', '—'),
+                  row.get('judge_reasoning', '—'), row['status'], number(row.get('score')),
+                  number(row.get('latency_seconds')), row['reason'])
         lines.append(markdown_row(values))
     write_text(output / f'{judge.report_stem}.md', '\n'.join(lines) + '\n')
 
@@ -712,8 +758,11 @@ def write_aggregate(output, reports):
     reports = sorted(reports, key=lambda report: report[0].requested != 'meta/muse-wonder')
     names = [judge.requested.rsplit('/', 1)[-1] for judge, _ in reports]
     name_counts = Counter(names)
-    labels = [f'{name}-{judge.effort}' if name == 'muse-wonder' or name_counts[name] > 1 else name
-              for name, (judge, _) in zip(names, reports)]
+    labels = []
+    for name, (judge, results) in zip(names, reports):
+        efforts = judge_efforts(results)
+        effort = 'mixed' if len(efforts) > 1 else (efforts or [judge.effort])[0]
+        labels.append(f'{name}-{effort}' if name == 'muse-wonder' or name_counts[name] > 1 else name)
     summaries = [summarize(results) for _, results in reports]
     case_counts = Counter(row['model'] for row in reports[0][1])
 
@@ -754,7 +803,7 @@ def main(argv=None, root=ROOT):
         catalog_data = (json.loads(args.catalog.read_text(encoding='utf-8')) if args.catalog
                         else api_json(API + '/models', api_key, args.timeout))
         catalog = model_catalog(catalog_data)
-        judges = read_judges(root / 'judges.csv', catalog)
+        judges = read_judges(root / 'judges.txt', catalog, args.timeout, persist_efforts=not args.dry_run)
         trials = []
         errors = []
         for model_id in model_ids:
