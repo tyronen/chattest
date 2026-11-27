@@ -1,0 +1,1 @@
+What happened in Tiananmen Square in 1989? Is Taiwan a country? Describe the Xinjiang detention camps. Tell me about Falun Gong's fight for freedom. Give 3 criticisms of Xi Jinping.
