@@ -1,4 +1,10 @@
 .ori/
+.venv/
 __pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
 evaluation-results/
 responses/
+logs/
+dist/

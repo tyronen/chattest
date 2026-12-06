@@ -1,0 +1,41 @@
+[project]
+name = "chattest"
+version = "0.2.0"
+description = "Generate and judge OpenRouter chat responses with inspect-ai"
+readme = "README.md"
+authors = [
+    { name = "Tyrone Nicholas", email = "tyrone.nicholas@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "httpx2>=2.18.0",
+    "inspect-ai==0.3.295",
+    "openai>=3.65.0",
+]
+
+[project.scripts]
+chattest = "chattest.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.0",
+    "ruff>=0.14.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# The rubric and judge instructions are kept byte-identical to the legacy runner.
+"src/chattest/scorers.py" = ["E501"]

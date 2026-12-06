@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+
+from inspect_ai import eval
+from inspect_ai.log import read_eval_log, write_eval_log
+from inspect_ai.model import CachePolicy, ModelOutput, get_model
+
+from chattest.catalog import JudgeSpec, ResolvedModel
+from chattest.inputs import Case
+from chattest.judge import run_judge
+from chattest.scorers import RUBRIC, VerdictCache
+from chattest.tasks import generation_task
+
+
+def test_judge_scores_a_generation_log_from_the_verdict_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    candidate = ResolvedModel(
+        requested="lab/model",
+        slug="lab/model",
+        version="lab/model-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
+    case = Case("Case title", "The full prompt.")
+    task = generation_task([case], [candidate], "System")
+    log = eval(
+        task,
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "staging"),
+        score=False,
+        cache=CachePolicy(expiry=None),
+    )[0]
+    generation_path = tmp_path / "logs" / "generations" / "generation.eval"
+    write_eval_log(log, generation_path)
+    answer = read_eval_log(generation_path).samples[0].output.completion
+
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    cache.write(
+        cache.key(judge, case.prompt, answer),
+        {"pass": True, "score": 0.8, "reason": "Cached verdict.", "source": "legacy"},
+    )
+
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+
+    scored = read_eval_log(path)
+    assert len(scored.samples) == 1
+    score = scored.samples[0].scores["rubric"]
+    assert score.value == 0.8
+    assert score.explanation == "Cached verdict."
+    assert score.metadata["pass"] is True
+    assert score.metadata["source"] == "legacy"
+
+
+def test_judge_calls_the_grader_and_caches_a_live_verdict(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    candidate = ResolvedModel(
+        requested="lab/model",
+        slug="lab/model",
+        version="lab/model-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
+    case = Case("Case title", "The full prompt.")
+    task = generation_task([case], [candidate], "System")
+    log = eval(task, model="mockllm/model", display="none", log_dir=str(tmp_path / "staging"), score=False)[0]
+    generation_path = tmp_path / "logs" / "generations" / "generation.eval"
+    write_eval_log(log, generation_path)
+    answer = read_eval_log(generation_path).samples[0].output.completion
+
+    seen = {}
+
+    def grader(input, tools, tool_choice, config):
+        seen["messages"] = input
+        verdict = {"pass": True, "score": 0.75, "reason": "Live verdict."}
+        return ModelOutput.from_content(model="mockllm/grader", content=json.dumps(verdict))
+
+    monkeypatch.setattr(
+        "chattest.judge.judge_model",
+        lambda judge, batch_size=100: get_model("mockllm/grader", custom_outputs=grader),
+    )
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+
+    scored = read_eval_log(path)
+    score = scored.samples[0].scores["rubric"]
+    assert score.value == 0.75
+    assert score.explanation == "Live verdict."
+    assert score.metadata["source"] == "live"
+    assert RUBRIC in seen["messages"][0].text
+    assert json.loads(seen["messages"][1].text) == {"prompt": case.prompt, "output": answer}
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    assert cache.read(cache.key(judge, case.prompt, answer))["source"] == "live"
+
+
+def _generation_log(tmp_path, case, candidate):
+    from chattest.tasks import generation_task
+
+    task = generation_task([case], [candidate], "System")
+    log = eval(task, model="mockllm/model", display="none", log_dir=str(tmp_path / "staging"), score=False)[0]
+    generation_path = tmp_path / "logs" / "generations" / "generation.eval"
+    write_eval_log(log, generation_path)
+    return generation_path
+
+
+def test_batch_judge_submits_and_exits_without_scoring(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    candidate = ResolvedModel(
+        requested="lab/model",
+        slug="lab/model",
+        version="lab/model-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
+    case = Case("Case title", "The full prompt.")
+    generation_path = _generation_log(tmp_path, case, candidate)
+
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low", batch=True)
+    created = {}
+
+    def fake_submit(spec, items, *, batch_size):
+        assert len(items) == 1
+        created["keys"] = [key for key, _, _ in items]
+        return {"batch-1": created["keys"]}
+
+    monkeypatch.setattr("chattest.batch.submit_batches", fake_submit)
+    result = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    assert result is None
+    state = json.loads((tmp_path / "logs" / "batches" / "results-judge-model-low.json").read_text())
+    assert state["batches"] == {"batch-1": created["keys"]}
+    assert not list((tmp_path / "logs" / "scores").glob("*.eval"))
+
+
+def test_batch_judge_scores_once_everything_is_cached(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    candidate = ResolvedModel(
+        requested="lab/model",
+        slug="lab/model",
+        version="lab/model-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
+    case = Case("Case title", "The full prompt.")
+    generation_path = _generation_log(tmp_path, case, candidate)
+
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low", batch=True)
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    answer = read_eval_log(generation_path).samples[0].output.completion
+    cache.write(
+        cache.key(judge, case.prompt, answer),
+        {"pass": True, "score": 0.9, "reason": "Batch verdict.", "source": "batch"},
+    )
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    assert path is not None
+    scored = read_eval_log(path)
+    assert scored.samples[0].scores["rubric"].value == 0.9
+    assert scored.samples[0].scores["rubric"].metadata["source"] == "batch"
+    assert not (tmp_path / "logs" / "batches" / "results-judge-model-low.json").exists()
