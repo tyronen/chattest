@@ -179,7 +179,9 @@ def build_parser() -> argparse.ArgumentParser:
     judge.add_argument(
         "--reuse-legacy", action="store_true", help="Reuse matching OpenRouter verdicts from evaluation-results"
     )
-    judge.add_argument("--batch-size", type=int, default=100, help="Target number of requests per batch")
+    judge.add_argument(
+        "--batch-size", type=int, default=100, help="Max requests per batch (capped to outstanding)"
+    )
     judge.set_defaults(func=_cmd_judge)
 
     report = subparsers.add_parser("report", help="Write CSV and JSON reports from scored logs")

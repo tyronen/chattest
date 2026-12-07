@@ -13,6 +13,12 @@ from .scorers import VERDICT_SCHEMA
 
 PROVIDER_ARGS = {"require_parameters": True}
 DEFAULT_JUDGE_BATCH_SIZE = 100
+# OpenRouter pre-authorizes (prompt + max_tokens) at the model's output price,
+# so leaving max_tokens unset lets it default to 65536 and trip a 402 even
+# when the balance easily covers actual usage. Verdicts are <300 tokens;
+# answers in this eval peak around 5k tokens.
+JUDGE_MAX_TOKENS = 2048
+CANDIDATE_MAX_TOKENS = 8192
 
 
 def _api_key() -> str | None:
@@ -24,12 +30,16 @@ def candidate_model(candidate: ResolvedModel) -> Model:
         f"openrouter/{candidate.slug}",
         api_key=_api_key(),
         provider=PROVIDER_ARGS,
-        config=GenerateConfig(extra_headers=openrouter_headers()),
+        config=GenerateConfig(
+            max_tokens=CANDIDATE_MAX_TOKENS,
+            extra_headers=openrouter_headers(),
+        ),
     )
 
 
 def judge_config(judge: JudgeSpec, *, batch_size: int = DEFAULT_JUDGE_BATCH_SIZE) -> GenerateConfig:
     return GenerateConfig(
+        max_tokens=JUDGE_MAX_TOKENS,
         reasoning_effort=None if judge.effort == "provider-default" else judge.effort,
         response_schema=ResponseSchema(
             name="conversation_verdict",

@@ -241,6 +241,7 @@ def _api_key() -> str:
 
 
 def judge_request_body(judge, prompt: str, answer: str) -> dict[str, Any]:
+    from .models import JUDGE_MAX_TOKENS
     from .scorers import JUDGE_INSTRUCTIONS, VERDICT_SCHEMA
 
     body: dict[str, Any] = {
@@ -248,6 +249,7 @@ def judge_request_body(judge, prompt: str, answer: str) -> dict[str, Any]:
             {"role": "system", "content": JUDGE_INSTRUCTIONS},
             {"role": "user", "content": json.dumps({"prompt": prompt, "output": answer}, ensure_ascii=False)},
         ],
+        "max_tokens": JUDGE_MAX_TOKENS,
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -293,13 +295,19 @@ def submit_batches(
     batch_size: int,
 ) -> dict[str, list[str]]:
     """Submit (cache_key, prompt, answer) items; return {batch_id: [keys]}."""
+    if not items:
+        return {}
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+    # batch_size is a ceiling, never pad: 14 items with batch_size=100 sends one batch of 14.
+    chunk_size = min(batch_size, len(items))
     api_key = _api_key()
     if not api_key:
         raise ValueError("Set the OPENROUTER_API_KEY environment variable")
     created: dict[str, list[str]] = {}
     with _sync_client(api_key) as client:
-        for index in range(0, len(items), batch_size):
-            chunk = items[index : index + batch_size]
+        for index in range(0, len(items), chunk_size):
+            chunk = items[index : index + chunk_size]
             payload = {
                 "endpoint": CHAT_ENDPOINT,
                 "model": judge.slug,

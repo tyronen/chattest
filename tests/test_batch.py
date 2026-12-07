@@ -134,3 +134,62 @@ def test_batch_provider_routes_requests_through_its_batcher(monkeypatch):
     )
     assert result is expected
     assert seen["request"]["model"] == "judge/model"
+
+
+def test_submit_batches_caps_batch_size_to_items(monkeypatch):
+    import pytest
+
+    from chattest import batch as batch_module
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    spec = JudgeSpec(
+        requested="judge/model",
+        slug="judge/model",
+        version="judge/model-v1",
+        effort="low",
+        batch=True,
+    )
+    payloads = []
+
+    class FakeResponse:
+        _count = 0
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            type(self)._count += 1
+            return {"id": f"batch-{type(self)._count}"}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, path, json):
+            payloads.append(json["requests"])
+            return FakeResponse()
+
+    monkeypatch.setattr(batch_module, "_sync_client", lambda api_key: FakeClient())
+    items = [(f"key-{i}", "prompt", "answer") for i in range(14)]
+
+    # batch_size larger than the workload sends a single batch of 14, never padded to 100.
+    created = batch_module.submit_batches(spec, items, batch_size=100)
+    assert len(created) == 1
+    assert len(next(iter(created.values()))) == 14
+    assert len(payloads) == 1 and len(payloads[0]) == 14
+
+    # smaller ceilings still chunk correctly.
+    payloads.clear()
+    FakeResponse._count = 0
+    created = batch_module.submit_batches(spec, items, batch_size=10)
+    assert sorted(len(keys) for keys in created.values()) == [4, 10]
+
+    assert batch_module.submit_batches(spec, [], batch_size=100) == {}
+    with pytest.raises(ValueError):
+        batch_module.submit_batches(spec, items, batch_size=0)
