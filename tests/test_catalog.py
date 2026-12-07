@@ -10,7 +10,6 @@ from chattest.catalog import (
     resolve_model,
 )
 from chattest.inputs import ModelEntry
-from chattest.legacy import response_key
 
 
 def catalog(*rows: dict) -> dict:
@@ -46,12 +45,6 @@ def test_binary_models_have_a_documented_on_or_off_default():
     assert provider_default_reasoning(
         {"reasoning": {"mandatory": False, "default_enabled": True, "supports_max_tokens": True}}
     ) == ("on (default budget)", "catalog-default")
-
-
-def test_disabled_reasoning_is_cache_equivalent_to_none():
-    disabled = response_key("model", "system", "prompt", {"enabled": False})
-    assert disabled == response_key("model", "system", "prompt", {"effort": "none"})
-    assert disabled != response_key("model", "system", "prompt", None)
 
 
 def test_resolve_model_uses_canonical_version_and_alias():

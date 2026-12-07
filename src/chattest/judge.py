@@ -8,7 +8,6 @@ from inspect_ai import score
 from inspect_ai.log import EvalLog, read_eval_log, write_eval_log
 
 from .catalog import JudgeSpec
-from .legacy import seed_verdicts
 from .manifest import record_judge, score_log_path, verdicts_dir
 from .models import judge_model
 from .scorers import VerdictCache, rubric_scorer
@@ -16,7 +15,7 @@ from .scorers import VerdictCache, rubric_scorer
 
 def combine_logs(paths: list[Path]) -> EvalLog:
     if not paths:
-        raise ValueError("No generation logs to judge; run `chattest generate` or `chattest import` first")
+        raise ValueError("No generation logs to judge; run `chattest generate` first")
     logs = [read_eval_log(path) for path in paths]
     samples = [sample for log in logs for sample in (log.samples or [])]
     if not samples:
@@ -33,15 +32,11 @@ def run_judge(
     judge: JudgeSpec,
     generation_logs: dict[str, Path],
     *,
-    reuse_legacy: bool = False,
     display: str = "none",
     batch_size: int = 100,
 ) -> Path | None:
     """Score generation logs with one judge. Batch judges submit, exit, and finish on a later run."""
     cache = VerdictCache(verdicts_dir(root))
-    if reuse_legacy:
-        seeded = seed_verdicts(root, judge, cache)
-        print(f"Reused {seeded} legacy verdicts for {judge.requested} [{judge.effort}]", flush=True)
     combined = combine_logs(list(generation_logs.values()))
     if judge.batch:
         return _run_batch_judge(root, judge, combined, cache, batch_size=batch_size)

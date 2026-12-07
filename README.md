@@ -21,7 +21,6 @@ Candidates always receive OpenRouter's `web_search`, `web_fetch`, and `datetime`
 ## Usage
 
 ```sh
-uv run chattest import          # replay answers from responses/cache, no API calls
 uv run chattest generate        # generate answers for models.txt
 uv run chattest judge           # judge the existing answer logs
 uv run chattest report          # write CSV and JSON reports
@@ -29,18 +28,7 @@ uv run chattest price           # refresh model-prices.csv
 uv run chattest answer TITLE MODEL
 ```
 
-`generate` and `judge` accept a list of model IDs to restrict the run. `judge` also accepts `--judge`, `--reasoning`, `--reuse-legacy`, and `--batch-size`. Judges marked `:batch` in `judges.txt` submit OpenRouter batches and exit; rerun `judge` to poll them, and the score log is written once every verdict is cached. `generate` accepts `--reasoning lowest|default` and `--limit` for a smoke test.
-
-The first run can reuse the previous evaluation:
-
-```sh
-uv run chattest import
-uv run chattest generate anthropic/claude-sonnet-5   # only the changed version is missing
-uv run chattest judge --reuse-legacy
-uv run chattest report
-```
-
-`import` replays the old `responses/cache` answers into inspect logs at zero API cost. `--reuse-legacy` seeds the verdict cache from matching OpenRouter reports in `evaluation-results`; Codex-era verdicts are not reused.
+`generate` and `judge` accept a list of model IDs to restrict the run. `judge` also accepts `--judge`, `--reasoning`, and `--batch-size`. Judges marked `:batch` in `judges.txt` submit OpenRouter batches and exit; rerun `judge` to poll them, and the score log is written once every verdict is cached. `generate` accepts `--reasoning lowest|default` and `--limit` for a smoke test.
 
 ## Reasoning
 

@@ -79,7 +79,7 @@ def parse_verdict(text: str) -> dict:
 
 
 class VerdictCache:
-    """Content-addressed verdict cache shared by live runs and legacy imports."""
+    """Content-addressed verdict cache shared across runs."""
 
     def __init__(self, path: Path):
         self.path = path

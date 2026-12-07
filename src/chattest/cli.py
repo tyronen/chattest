@@ -11,7 +11,6 @@ from pathlib import Path
 from .answers import find_answer
 from .catalog import fetch_catalog, model_catalog, resolve_judge, resolve_model
 from .generate import run_generation
-from .importer import run_import
 from .inputs import ModelEntry, read_cases, read_model_entries, read_system_prompt
 from .judge import run_judge
 from .manifest import generation_logs, judge_specs, score_log_path
@@ -75,15 +74,6 @@ def _cmd_generate(root: Path, args) -> int:
     return 0
 
 
-def _cmd_import(root: Path, args) -> int:
-    catalog = _catalog(root, args)
-    entries = read_model_entries(root / "models.txt")
-    candidates = _resolve_candidates(catalog, entries, "lowest")
-    cases = read_cases(root / "user-messages.md")
-    system_prompt = read_system_prompt(root / "system-prompt.md")
-    run_import(root, candidates, cases, system_prompt, display=args.display)
-    return 0
-
 def _selected_judges(catalog: dict, root: Path, args) -> list:
     entries = _filter_entries(read_model_entries(root / "judges.txt"), args.judges, "judges.txt")
     judges = []
@@ -108,13 +98,12 @@ def _cmd_judge(root: Path, args) -> int:
         missing = sorted(set(args.models) - set(logs))
         raise ValueError(f"No generation log for: {', '.join(missing)}")
     if not logs:
-        raise ValueError("No generation logs found; run `chattest import` or `chattest generate` first")
+        raise ValueError("No generation logs found; run `chattest generate` first")
     for judge in judges:
         run_judge(
             root,
             judge,
             logs,
-            reuse_legacy=args.reuse_legacy,
             display=args.display,
             batch_size=args.batch_size,
         )
@@ -167,17 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("--limit", type=int, help="Limit samples per model (for smoke tests)")
     generate.set_defaults(func=_cmd_generate)
 
-    importer = subparsers.add_parser("import", help="Import answers from responses/cache")
-    importer.set_defaults(func=_cmd_import)
-
     judge = subparsers.add_parser("judge", help="Judge existing generation logs")
     judge.add_argument("models", nargs="*", help="Only these candidates from models.txt")
     judge.add_argument("--judge", dest="judges", action="append", default=[], help="Only this judge from judges.txt")
     judge.add_argument(
         "--reasoning", default="lowest", help="Override judge reasoning effort (lowest, default, or a level)"
-    )
-    judge.add_argument(
-        "--reuse-legacy", action="store_true", help="Reuse matching OpenRouter verdicts from evaluation-results"
     )
     judge.add_argument(
         "--batch-size", type=int, default=100, help="Max requests per batch (capped to outstanding)"
