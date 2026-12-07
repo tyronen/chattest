@@ -8,3 +8,6 @@ evaluation-results/
 responses/
 logs/
 dist/
+system-prompt.md
+user-messages.md
+*.txt
