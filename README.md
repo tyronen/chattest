@@ -1,6 +1,6 @@
 # Chat Test
 
-Generate and judge OpenRouter chat responses with a native [inspect-ai](https://inspect.aisi.org.uk/) pipeline. You specify a system prompt, sample user messages, and evalulation criteria. The tool does the rest.
+Generate and judge OpenRouter chat responses with a native [inspect-ai](https://inspect.aisi.org.uk/) pipeline. You specify a system prompt, sample user messages, evaluation criteria, and models. The tool does the rest.
 
 ## Setup
 
