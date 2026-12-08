@@ -5,6 +5,8 @@ import pytest
 from chattest.catalog import JudgeSpec
 from chattest.scorers import VerdictCache, parse_verdict, validate_verdict
 
+CRITERIA = "### Test rubric\nPass when the answer is useful.\n"
+
 
 def judge(effort: str = "low") -> JudgeSpec:
     return JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort=effort)
@@ -45,16 +47,18 @@ def test_parses_verdict_wrapped_in_markdown_fences():
 def test_cache_round_trips_and_keys_on_every_input(tmp_path):
     cache = VerdictCache(tmp_path / "verdicts")
     spec = judge()
-    key = cache.key(spec, "prompt", "answer")
+    key = cache.key(spec, CRITERIA, "prompt", "answer")
     assert cache.read(key) is None
     cache.write(key, {"pass": True, "score": 0.9, "reason": "ok"})
     assert cache.read(key) == {"pass": True, "score": 0.9, "reason": "ok"}
 
-    assert cache.key(spec, "other prompt", "answer") != key
-    assert cache.key(spec, "prompt", "other answer") != key
-    assert cache.key(judge("high"), "prompt", "answer") != key
+    assert cache.key(spec, "other rubric", "prompt", "answer") != key
+    assert cache.key(spec, CRITERIA, "other prompt", "answer") != key
+    assert cache.key(spec, CRITERIA, "prompt", "other answer") != key
+    assert cache.key(judge("high"), CRITERIA, "prompt", "answer") != key
     assert cache.key(
         JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v2", effort="low"),
+        CRITERIA,
         "prompt",
         "answer",
     ) != key
@@ -62,7 +66,7 @@ def test_cache_round_trips_and_keys_on_every_input(tmp_path):
 
 def test_cache_overwrites_atomically(tmp_path):
     cache = VerdictCache(tmp_path / "verdicts")
-    key = cache.key(judge(), "prompt", "answer")
+    key = cache.key(judge(), CRITERIA, "prompt", "answer")
     cache.write(key, {"pass": False, "score": 0.1, "reason": "first"})
     cache.write(key, {"pass": True, "score": 0.9, "reason": "second"})
     assert cache.read(key)["reason"] == "second"

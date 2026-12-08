@@ -11,7 +11,7 @@ from pathlib import Path
 from .answers import find_answer
 from .catalog import fetch_catalog, model_catalog, resolve_judge, resolve_model
 from .generate import run_generation
-from .inputs import ModelEntry, read_cases, read_model_entries, read_system_prompt
+from .inputs import ModelEntry, read_cases, read_criteria, read_model_entries, read_system_prompt
 from .judge import run_judge
 from .manifest import generation_logs, judge_specs, score_log_path
 from .manifest import mode as manifest_mode
@@ -93,6 +93,7 @@ def _cmd_judge(root: Path, args) -> int:
         raise ValueError("Set the OPENROUTER_API_KEY environment variable")
     catalog = _catalog(root, args)
     judges = _selected_judges(catalog, root, args)
+    criteria = read_criteria(root / "criteria.md")
     logs = generation_logs(root, args.models or None)
     if args.models and len(logs) != len(args.models):
         missing = sorted(set(args.models) - set(logs))
@@ -104,6 +105,7 @@ def _cmd_judge(root: Path, args) -> int:
             root,
             judge,
             logs,
+            criteria,
             display=args.display,
             batch_size=args.batch_size,
         )

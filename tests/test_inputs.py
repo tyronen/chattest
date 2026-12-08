@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from chattest.inputs import BATCH_SUFFIX, ModelEntry, read_cases, read_model_entries, read_system_prompt
+from chattest.inputs import BATCH_SUFFIX, ModelEntry, read_cases, read_criteria, read_model_entries, read_system_prompt
 
 
 def test_reads_h1_message_bodies(tmp_path):
@@ -55,3 +55,12 @@ def test_read_system_prompt_requires_text(tmp_path):
         read_system_prompt(path)
     path.write_text("Be useful.\n")
     assert read_system_prompt(path) == "Be useful.\n"
+
+
+def test_read_criteria_requires_text(tmp_path):
+    path = tmp_path / "criteria.md"
+    path.write_text("\n")
+    with pytest.raises(ValueError, match="empty"):
+        read_criteria(path)
+    path.write_text("### Criteria\nPass when useful.\n")
+    assert read_criteria(path) == "### Criteria\nPass when useful.\n"

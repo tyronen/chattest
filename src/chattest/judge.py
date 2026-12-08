@@ -31,6 +31,7 @@ def run_judge(
     root: Path,
     judge: JudgeSpec,
     generation_logs: dict[str, Path],
+    criteria: str,
     *,
     display: str = "none",
     batch_size: int = 100,
@@ -39,11 +40,11 @@ def run_judge(
     cache = VerdictCache(verdicts_dir(root))
     combined = combine_logs(list(generation_logs.values()))
     if judge.batch:
-        return _run_batch_judge(root, judge, combined, cache, batch_size=batch_size)
+        return _run_batch_judge(root, judge, combined, cache, criteria, batch_size=batch_size)
     cached = sum(
         1
         for sample in combined.samples or []
-        if cache.read(cache.key(judge, sample.metadata["prompt"], sample.output.completion)) is not None
+        if cache.read(cache.key(judge, criteria, sample.metadata["prompt"], sample.output.completion)) is not None
     )
     total = len(combined.samples or [])
     print(
@@ -53,7 +54,7 @@ def run_judge(
     )
     scored = score(
         combined,
-        {"rubric": rubric_scorer(judge, cache)},
+        {"rubric": rubric_scorer(judge, criteria, cache)},
         model="mockllm/model",
         model_roles={"grader": judge_model(judge, batch_size=batch_size)},
         action="overwrite",
@@ -67,7 +68,13 @@ def run_judge(
 
 
 def _run_batch_judge(
-    root: Path, judge: JudgeSpec, combined: EvalLog, cache: VerdictCache, *, batch_size: int
+    root: Path,
+    judge: JudgeSpec,
+    combined: EvalLog,
+    cache: VerdictCache,
+    criteria: str,
+    *,
+    batch_size: int,
 ) -> Path | None:
     from dataclasses import replace
 
@@ -85,7 +92,7 @@ def _run_batch_judge(
     for sample in samples:
         prompt = sample.metadata["prompt"]
         answer = sample.output.completion
-        keys[cache.key(judge, prompt, answer)] = (prompt, answer)
+        keys[cache.key(judge, criteria, prompt, answer)] = (prompt, answer)
     total = len(keys)
 
     state = load_pending(root, judge.report_stem)
@@ -115,7 +122,7 @@ def _run_batch_judge(
         flush=True,
     )
     if unsubmitted:
-        created = submit_batches(judge, unsubmitted, batch_size=batch_size)
+        created = submit_batches(judge, criteria, unsubmitted, batch_size=batch_size)
         batches = state.get("batches", {})
         batches.update(created)
         save_pending(
@@ -145,7 +152,7 @@ def _run_batch_judge(
     sync_judge = replace(judge, batch=False)
     scored = score(
         combined,
-        {"rubric": rubric_scorer(sync_judge, cache)},
+        {"rubric": rubric_scorer(sync_judge, criteria, cache)},
         model="mockllm/model",
         model_roles={"grader": judge_model(sync_judge, batch_size=batch_size)},
         action="overwrite",

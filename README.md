@@ -1,6 +1,6 @@
-# Conversation evaluation
+# Chat Test
 
-Generate and judge OpenRouter chat responses with a native [inspect-ai](https://inspect.aisi.org.uk/) pipeline.
+Generate and judge OpenRouter chat responses with a native [inspect-ai](https://inspect.aisi.org.uk/) pipeline. You specify a system prompt, sample user messages, and evalulation criteria. The tool does the rest.
 
 ## Setup
 
@@ -9,12 +9,15 @@ uv sync
 export OPENROUTER_API_KEY='your-key'
 ```
 
-## Inputs
+## Input files
 
-- `models.txt` lists candidate OpenRouter model IDs, one per line. Blank lines, comments, and duplicates are ignored.
-- `system-prompt.md` supplies the shared system prompt.
-- `user-messages.md` holds the cases. Each H1 is a case title; its body is the user message.
-- `judges.txt` lists judge model IDs, one per line. Add a `:batch` suffix to use OpenRouter's batch API for that judge.
+| Name               | Format                                                                                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `models.txt`       | OpenRouter IDs of the models to be evaluated, one per line. Batch models are **not** supported.                                                                                                                                                   |
+| `system-prompt.md` | System prompt used by all conversations                                                                                                                                                                                                           |
+| `user-messages.md` | The user messages you will test on. Use the following format:<br><br># title of a case (avoid spaces)<br>A user message the assistant will respond to<br><br># title of the next case<br>Another user message etc.                                |
+| `judges.txt`       | OpenRouter IDs of the models doing the judging, one per line. Batch models **are** supported.                                                                                                                                                     |
+| `criteria.md`      | The judging criteria to be used. As many as you wish. Each should have a passing criteria. Use the following format:<br><br>### subtitle of a criterion<br>Judge whether the response...<br>Pass only when...<br><br>### next subtitle<br>... etc |
 
 Candidates always receive OpenRouter's `web_search`, `web_fetch`, and `datetime` server tools. Generation is synchronous because those tools are not available through the batch API.
 
@@ -46,7 +49,7 @@ A judge passes a response only when its JSON verdict says `pass` and its score i
 - `evaluation-results/results.csv` combines pass counts and mean scores across judges.
 - `evaluation-results/model-prices.csv` lists standard-context prices and an effective price per million tokens.
 
-Generation answers are cached permanently and scoped to the resolved model version. A judge verdict is cached by judge version, reasoning effort, instructions, schema, prompt, and exact answer, so re-running a judge costs nothing when the inputs are unchanged.
+Generation answers are cached permanently and scoped to the resolved model version. A judge verdict is cached by judge version, reasoning effort, criteria, schema, prompt, and exact answer, so re-running a judge costs nothing when the inputs are unchanged.
 
 Requests send OpenRouter attribution headers so usage appears as `chattest` instead of an unknown app. The default referer is `https://localhost/chattest`; set `CHATTEST_OPENROUTER_REFERER` to your own app URL if you have one.
 

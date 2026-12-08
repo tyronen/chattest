@@ -1,4 +1,4 @@
-"""Read the local evaluation inputs: cases, models, judges, and system prompt."""
+"""Read the local evaluation inputs: cases, models, judges, prompt, and criteria."""
 
 from __future__ import annotations
 
@@ -87,3 +87,10 @@ def read_system_prompt(path: Path) -> str:
     if not prompt.strip():
         raise ValueError(f"{path.name} is empty")
     return prompt
+
+
+def read_criteria(path: Path) -> str:
+    criteria = path.read_text(encoding="utf-8")
+    if not criteria.strip():
+        raise ValueError(f"{path.name} is empty")
+    return criteria

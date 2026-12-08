@@ -11,6 +11,8 @@ from chattest.batch import OpenRouterBatcher, OpenRouterBatchInfo, _result_from_
 from chattest.catalog import JudgeSpec
 from chattest.models import judge_model
 
+CRITERIA = "### Test rubric\nPass when the answer is useful.\n"
+
 
 def completion_body(text: str = "hello") -> dict:
     return {
@@ -179,7 +181,7 @@ def test_submit_batches_caps_batch_size_to_items(monkeypatch):
     items = [(f"key-{i}", "prompt", "answer") for i in range(14)]
 
     # batch_size larger than the workload sends a single batch of 14, never padded to 100.
-    created = batch_module.submit_batches(spec, items, batch_size=100)
+    created = batch_module.submit_batches(spec, CRITERIA, items, batch_size=100)
     assert len(created) == 1
     assert len(next(iter(created.values()))) == 14
     assert len(payloads) == 1 and len(payloads[0]) == 14
@@ -187,9 +189,9 @@ def test_submit_batches_caps_batch_size_to_items(monkeypatch):
     # smaller ceilings still chunk correctly.
     payloads.clear()
     FakeResponse._count = 0
-    created = batch_module.submit_batches(spec, items, batch_size=10)
+    created = batch_module.submit_batches(spec, CRITERIA, items, batch_size=10)
     assert sorted(len(keys) for keys in created.values()) == [4, 10]
 
-    assert batch_module.submit_batches(spec, [], batch_size=100) == {}
+    assert batch_module.submit_batches(spec, CRITERIA, [], batch_size=100) == {}
     with pytest.raises(ValueError):
-        batch_module.submit_batches(spec, items, batch_size=0)
+        batch_module.submit_batches(spec, CRITERIA, items, batch_size=0)

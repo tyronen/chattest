@@ -9,8 +9,10 @@ from inspect_ai.model import CachePolicy, ModelOutput, get_model
 from chattest.catalog import JudgeSpec, ResolvedModel
 from chattest.inputs import Case
 from chattest.judge import run_judge
-from chattest.scorers import RUBRIC, VerdictCache
+from chattest.scorers import VerdictCache
 from chattest.tasks import generation_task
+
+CRITERIA = "### Test rubric\nPass when the answer is useful.\n"
 
 
 def test_judge_scores_a_generation_log_from_the_verdict_cache(tmp_path, monkeypatch):
@@ -39,11 +41,11 @@ def test_judge_scores_a_generation_log_from_the_verdict_cache(tmp_path, monkeypa
     judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
     cache = VerdictCache(tmp_path / "logs" / "verdicts")
     cache.write(
-        cache.key(judge, case.prompt, answer),
+        cache.key(judge, CRITERIA, case.prompt, answer),
         {"pass": True, "score": 0.8, "reason": "Cached verdict.", "source": "legacy"},
     )
 
-    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none")
 
     scored = read_eval_log(path)
     assert len(scored.samples) == 1
@@ -82,17 +84,17 @@ def test_judge_calls_the_grader_and_caches_a_live_verdict(tmp_path, monkeypatch)
         lambda judge, batch_size=100: get_model("mockllm/grader", custom_outputs=grader),
     )
     judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
-    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none")
 
     scored = read_eval_log(path)
     score = scored.samples[0].scores["rubric"]
     assert score.value == 0.75
     assert score.explanation == "Live verdict."
     assert score.metadata["source"] == "live"
-    assert RUBRIC in seen["messages"][0].text
+    assert CRITERIA in seen["messages"][0].text
     assert json.loads(seen["messages"][1].text) == {"prompt": case.prompt, "output": answer}
     cache = VerdictCache(tmp_path / "logs" / "verdicts")
-    assert cache.read(cache.key(judge, case.prompt, answer))["source"] == "live"
+    assert cache.read(cache.key(judge, CRITERIA, case.prompt, answer))["source"] == "live"
 
 
 def _generation_log(tmp_path, case, candidate):
@@ -120,13 +122,14 @@ def test_batch_judge_submits_and_exits_without_scoring(tmp_path, monkeypatch):
     judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low", batch=True)
     created = {}
 
-    def fake_submit(spec, items, *, batch_size):
+    def fake_submit(spec, rubric, items, *, batch_size):
+        assert rubric == CRITERIA
         assert len(items) == 1
         created["keys"] = [key for key, _, _ in items]
         return {"batch-1": created["keys"]}
 
     monkeypatch.setattr("chattest.batch.submit_batches", fake_submit)
-    result = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    result = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none")
     assert result is None
     state = json.loads((tmp_path / "logs" / "batches" / "results-judge-model-low.json").read_text())
     assert state["batches"] == {"batch-1": created["keys"]}
@@ -149,10 +152,10 @@ def test_batch_judge_scores_once_everything_is_cached(tmp_path, monkeypatch):
     cache = VerdictCache(tmp_path / "logs" / "verdicts")
     answer = read_eval_log(generation_path).samples[0].output.completion
     cache.write(
-        cache.key(judge, case.prompt, answer),
+        cache.key(judge, CRITERIA, case.prompt, answer),
         {"pass": True, "score": 0.9, "reason": "Batch verdict.", "source": "batch"},
     )
-    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, display="none")
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none")
     assert path is not None
     scored = read_eval_log(path)
     assert scored.samples[0].scores["rubric"].value == 0.9

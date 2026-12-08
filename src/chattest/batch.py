@@ -240,13 +240,13 @@ def _api_key() -> str:
     return os.environ.get("OPENROUTER_API_KEY", "").strip()
 
 
-def judge_request_body(judge, prompt: str, answer: str) -> dict[str, Any]:
+def judge_request_body(judge, criteria: str, prompt: str, answer: str) -> dict[str, Any]:
     from .models import JUDGE_MAX_TOKENS
-    from .scorers import JUDGE_INSTRUCTIONS, VERDICT_SCHEMA
+    from .scorers import VERDICT_SCHEMA, judge_instructions
 
     body: dict[str, Any] = {
         "messages": [
-            {"role": "system", "content": JUDGE_INSTRUCTIONS},
+            {"role": "system", "content": judge_instructions(criteria)},
             {"role": "user", "content": json.dumps({"prompt": prompt, "output": answer}, ensure_ascii=False)},
         ],
         "max_tokens": JUDGE_MAX_TOKENS,
@@ -290,6 +290,7 @@ def clear_pending(root: Path, stem: str) -> None:
 
 def submit_batches(
     judge,
+    criteria: str,
     items: list[tuple[str, str, str]],
     *,
     batch_size: int,
@@ -313,7 +314,7 @@ def submit_batches(
                 "model": judge.slug,
                 "completion_window": "24h",
                 "requests": [
-                    {"custom_id": key, "body": judge_request_body(judge, prompt, answer)}
+                    {"custom_id": key, "body": judge_request_body(judge, criteria, prompt, answer)}
                     for key, prompt, answer in chunk
                 ],
             }
