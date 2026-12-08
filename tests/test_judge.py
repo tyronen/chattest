@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from inspect_ai import eval
 from inspect_ai.log import read_eval_log, write_eval_log
 from inspect_ai.model import CachePolicy, ModelOutput, get_model
@@ -161,3 +162,61 @@ def test_batch_judge_scores_once_everything_is_cached(tmp_path, monkeypatch):
     assert scored.samples[0].scores["rubric"].value == 0.9
     assert scored.samples[0].scores["rubric"].metadata["source"] == "batch"
     assert not (tmp_path / "logs" / "batches" / "results-judge-model-low.json").exists()
+
+
+def _cached_judge_setup(tmp_path, monkeypatch, *, score: float = 0.8):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    candidate = ResolvedModel(
+        requested="lab/model",
+        slug="lab/model",
+        version="lab/model-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
+    case = Case("Case title", "The full prompt.")
+    generation_path = _generation_log(tmp_path, case, candidate)
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    answer = read_eval_log(generation_path).samples[0].output.completion
+    cache.write(
+        cache.key(judge, CRITERIA, case.prompt, answer),
+        {"pass": True, "score": score, "reason": "Cached verdict.", "source": "legacy"},
+    )
+    return judge, generation_path
+
+
+def test_judge_skips_when_the_score_log_exists(tmp_path, monkeypatch):
+    judge, generation_path = _cached_judge_setup(tmp_path, monkeypatch)
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none")
+    monkeypatch.setattr("chattest.judge.score", lambda *args, **kwargs: pytest.fail("score was called"))
+
+    assert run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, display="none") == path
+
+
+def test_judge_dry_run_reports_cached_verdicts_without_scoring(tmp_path, monkeypatch, capsys):
+    judge, generation_path = _cached_judge_setup(tmp_path, monkeypatch)
+    monkeypatch.setattr("chattest.judge.score", lambda *args, **kwargs: pytest.fail("score was called"))
+
+    assert run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, dry_run=True) is None
+
+    assert "Dry run: 0 judgment(s) would be requested. No API calls." in capsys.readouterr().out
+
+
+def test_judge_force_ignores_cached_verdicts(tmp_path, monkeypatch):
+    judge, generation_path = _cached_judge_setup(tmp_path, monkeypatch, score=0.9)
+
+    def grader(input, tools, tool_choice, config):
+        verdict = {"pass": True, "score": 0.4, "reason": "Fresh verdict."}
+        return ModelOutput.from_content(model="mockllm/grader", content=json.dumps(verdict))
+
+    monkeypatch.setattr(
+        "chattest.judge.judge_model",
+        lambda spec, batch_size=100: get_model("mockllm/grader", custom_outputs=grader),
+    )
+
+    path = run_judge(tmp_path, judge, {"lab/model": generation_path}, CRITERIA, force=True, display="none")
+
+    score = read_eval_log(path).samples[0].scores["rubric"]
+    assert score.value == 0.4
+    assert score.explanation == "Fresh verdict."
+    assert score.metadata["source"] == "live"

@@ -80,7 +80,9 @@ class VerdictCache:
         values = (judge.version, judge.effort, judge_instructions(criteria), VERDICT_SCHEMA, prompt, answer)
         return sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def read(self, key: str) -> dict | None:
+    def read(self, key: str, *, fresh: bool = False) -> dict | None:
+        if fresh:
+            return None
         try:
             return json.loads((self.path / f"{key}.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -115,12 +117,12 @@ def pass_rate():
 
 
 @scorer(metrics=[mean(), pass_rate()])
-def rubric_scorer(judge: JudgeSpec, criteria: str, cache: VerdictCache) -> Scorer:
+def rubric_scorer(judge: JudgeSpec, criteria: str, cache: VerdictCache, *, refresh: bool = False) -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
         prompt = state.metadata["prompt"]
         answer = state.output.completion
         key = cache.key(judge, criteria, prompt, answer)
-        verdict = cache.read(key)
+        verdict = cache.read(key, fresh=refresh)
         if verdict is None:
             grader = get_model(role="grader")
             result = await grader.generate(

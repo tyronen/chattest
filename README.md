@@ -33,6 +33,17 @@ uv run chattest answer TITLE MODEL
 
 `generate` and `judge` accept a list of model IDs to restrict the run. `judge` also accepts `--judge`, `--reasoning`, and `--batch-size`. Judges marked `:batch` in `judges.txt` submit OpenRouter batches and exit; rerun `judge` to poll them, and the score log is written once every verdict is cached. `generate` accepts `--reasoning lowest|default` and `--limit` for a smoke test.
 
+Both phases skip work whose output log already exists: `generate` skips candidates with a complete generation log, and `judge` skips judges with a score log. Use `--force` to run them again anyway; it also disables the answer or verdict cache so the work is actually redone. Rerun with `--force` after changing `system-prompt.md`, `user-messages.md`, or `criteria.md`.
+
+Both commands accept `--dry-run`, which reports what would run without calling any API:
+
+```sh
+uv run chattest generate --dry-run   # candidates that would be generated
+uv run chattest judge --dry-run      # cached verdicts vs judgments still needed
+```
+
+Generation can still be free when its answers are already in the local cache; the dry run reports any candidate that would run so you can decide whether to proceed.
+
 ## Reasoning
 
 By default each candidate and judge uses the lowest reasoning setting the OpenRouter catalog exposes. Named efforts use `none`, `low`, `minimal`, and so on; binary models use `off` and `on`. `generate --reasoning default` leaves reasoning unset. `judge --reasoning default` does the same, and `judge --reasoning LEVEL` requests a specific supported effort.

@@ -52,7 +52,7 @@ def _resolve_candidates(catalog: dict, entries: list[ModelEntry], reasoning: str
 
 
 def _cmd_generate(root: Path, args) -> int:
-    if not _api_key():
+    if not args.dry_run and not _api_key():
         raise ValueError("Set the OPENROUTER_API_KEY environment variable")
     catalog = _catalog(root, args)
     entries = _filter_entries(read_model_entries(root / "models.txt"), args.models, "models.txt")
@@ -70,6 +70,8 @@ def _cmd_generate(root: Path, args) -> int:
         display=args.display,
         limit=args.limit,
         mode=args.reasoning,
+        force=args.force,
+        dry_run=args.dry_run,
     )
     return 0
 
@@ -89,7 +91,7 @@ def _selected_judges(catalog: dict, root: Path, args) -> list:
 
 
 def _cmd_judge(root: Path, args) -> int:
-    if not _api_key():
+    if not args.dry_run and not _api_key():
         raise ValueError("Set the OPENROUTER_API_KEY environment variable")
     catalog = _catalog(root, args)
     judges = _selected_judges(catalog, root, args)
@@ -108,6 +110,8 @@ def _cmd_judge(root: Path, args) -> int:
             criteria,
             display=args.display,
             batch_size=args.batch_size,
+            force=args.force,
+            dry_run=args.dry_run,
         )
     return 0
 
@@ -156,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument("models", nargs="*", help="Only these model IDs from models.txt")
     generate.add_argument("--reasoning", choices=("lowest", "default"), default="lowest")
     generate.add_argument("--limit", type=int, help="Limit samples per model (for smoke tests)")
+    generate.add_argument(
+        "--force", action="store_true", help="Regenerate even when a log exists and ignore the answer cache"
+    )
+    generate.add_argument("--dry-run", action="store_true", help="Show what would run without calling any API")
     generate.set_defaults(func=_cmd_generate)
 
     judge = subparsers.add_parser("judge", help="Judge existing generation logs")
@@ -167,6 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     judge.add_argument(
         "--batch-size", type=int, default=100, help="Max requests per batch (capped to outstanding)"
     )
+    judge.add_argument(
+        "--force", action="store_true", help="Judge again even when a score log exists and ignore cached verdicts"
+    )
+    judge.add_argument("--dry-run", action="store_true", help="Show what would run without calling any API")
     judge.set_defaults(func=_cmd_judge)
 
     report = subparsers.add_parser("report", help="Write CSV and JSON reports from scored logs")

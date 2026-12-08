@@ -70,4 +70,5 @@ def test_cache_overwrites_atomically(tmp_path):
     cache.write(key, {"pass": False, "score": 0.1, "reason": "first"})
     cache.write(key, {"pass": True, "score": 0.9, "reason": "second"})
     assert cache.read(key)["reason"] == "second"
+    assert cache.read(key, fresh=True) is None
     assert not list((tmp_path / "verdicts").glob("*.tmp"))
