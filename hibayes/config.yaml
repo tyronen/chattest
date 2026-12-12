@@ -1,0 +1,59 @@
+data_loader:
+  paths:
+    extracted_data:
+      - hibayes/data.parquet
+
+data_process:
+  processors:
+    - groupby:
+        groupby_columns: [candidate, judge, topic]
+    - extract_features:
+        categorical_features: [candidate, judge, topic]
+        continuous_features: [n_total]
+        effect_coding_for_main_effects: true
+        interactions: true
+    - extract_observed_feature:
+        feature_name: n_correct
+
+model:
+  models:
+    - name: linear_group_binomial
+      config:
+        tag: _candidate_only
+        main_effects: [candidate]
+        fit: {samples: 2000, warmup: 1000, chains: 4, seed: 42, target_accept: 0.95}
+    - name: linear_group_binomial
+      config:
+        tag: _main_effects
+        main_effects: [candidate, judge, topic]
+        fit: {samples: 2000, warmup: 1000, chains: 4, seed: 42, target_accept: 0.95}
+    - name: linear_group_binomial
+      config:
+        tag: _candidate_judge_interaction
+        main_effects: [candidate, judge, topic]
+        interactions: [[candidate, judge]]
+        fit: {samples: 2000, warmup: 1000, chains: 4, seed: 42, target_accept: 0.95}
+
+check:
+  checkers:
+    - prior_predictive_plot: {plot_proportion: true, interactive: false}
+    - r_hat
+    - divergences
+    - ess_bulk
+    - ess_tail
+    - bfmi
+    - loo
+    - waic
+    - posterior_predictive_plot: {plot_proportion: true, interactive: false}
+
+communicate:
+  communicators:
+    - forest_plot: {vars: [candidate_effects], combined: true, vertical_line: 0}
+    - forest_plot: {vars: [judge_effects], combined: true, vertical_line: 0}
+    - forest_plot: {vars: [topic_effects], combined: true, vertical_line: 0}
+    - trace_plot: {best_model: false}
+    - summary_table: {best_model: false}
+    - model_comparison_plot: {ic: loo}
+
+platform:
+  device_type: cpu

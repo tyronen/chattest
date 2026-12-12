@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "hibayes[gpu]>=1.0.3",
     "httpx2>=2.18.0",
     "inspect-ai==0.3.295",
     "openai>=3.65.0",

@@ -12,3 +12,9 @@ system-prompt.md
 user-messages.md
 criteria.md
 *.txt
+*.csv
+*.xls*
+.agents
+.claude
+output/
+*.parquet
