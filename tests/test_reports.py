@@ -6,6 +6,7 @@ import json
 import pytest
 
 from chattest.catalog import JudgeSpec
+from chattest.html_report import write_html_report
 from chattest.reports import judge_efforts, read_effective_prices, write_aggregate, write_report
 
 
@@ -97,3 +98,17 @@ def test_reads_effective_prices_and_judge_efforts(tmp_path):
         dict(row("lab/one", "Second", "pass", 0.8), judge_reasoning="high"),
     ]
     assert judge_efforts(results) == ["high", "low"]
+
+
+def test_writes_self_contained_html_report(tmp_path):
+    first = [row("lab/one", "B-topic", "pass", 0.8), row("lab/one", "A-topic", "fail", 0.4)]
+    texts = {
+        ("lab/one", "A-topic"): ("Prompt A", "Answer A"),
+        ("lab/one", "B-topic"): ("Prompt B", "Answer B"),
+    }
+    path = write_html_report(tmp_path, [(judge("judge/one"), first)], texts)
+    content = path.read_text(encoding="utf-8")
+    assert path == tmp_path / "report.html"
+    assert "lab/one" in content
+    assert "Prompt A" in content
+    assert "Answer B" in content

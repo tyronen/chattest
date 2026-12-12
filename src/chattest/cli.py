@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 from dataclasses import replace
 from pathlib import Path
 
-from .answers import find_answer
 from .catalog import fetch_catalog, model_catalog, resolve_judge, resolve_model
 from .generate import run_generation
+from .html_report import read_prompts_and_answers, write_html_report
 from .inputs import ModelEntry, read_cases, read_criteria, read_model_entries, read_system_prompt
 from .judge import run_judge
 from .manifest import generation_logs, judge_specs, score_log_path
@@ -130,22 +129,15 @@ def _cmd_report(root: Path, args) -> int:
     if not reports:
         raise ValueError("No score logs found; run `chattest judge` first")
     write_aggregate(output, reports)
-    print(f"Reports and results.csv saved to {output}")
+    texts = read_prompts_and_answers(root, [judge for judge, _ in reports])
+    write_html_report(output, reports, texts)
+    print(f"Reports, results.csv, and report.html saved to {output}")
     return int(any(row["status"] == "error" for _, results in reports for row in results))
 
 
 def _cmd_price(root: Path, args) -> int:
     path = write_prices(root, _catalog(root, args))
     print(f"Saved effective prices to {path}")
-    return 0
-
-
-def _cmd_answer(root: Path, args) -> int:
-    answer = find_answer(root, args.title, args.model)
-    if answer is None:
-        print(f"No answer for {args.title!r} from {args.model}", file=sys.stderr)
-        return 1
-    print(answer)
     return 0
 
 
@@ -186,11 +178,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     price = subparsers.add_parser("price", help="Refresh model-prices.csv")
     price.set_defaults(func=_cmd_price)
-
-    answer = subparsers.add_parser("answer", help="Print a generated answer")
-    answer.add_argument("title", help="Message title from user-messages.md")
-    answer.add_argument("model", help="Model ID from models.txt or the resolved model version")
-    answer.set_defaults(func=_cmd_answer)
     return parser
 
 

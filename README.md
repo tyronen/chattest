@@ -26,9 +26,8 @@ Candidates always receive OpenRouter's `web_search`, `web_fetch`, and `datetime`
 ```sh
 uv run chattest generate        # generate answers for models.txt
 uv run chattest judge           # judge the existing answer logs
-uv run chattest report          # write CSV and JSON reports
+uv run chattest report          # write CSV, JSON, and HTML reports
 uv run chattest price           # refresh model-prices.csv
-uv run chattest answer TITLE MODEL
 ```
 
 `generate` and `judge` accept a list of model IDs to restrict the run. `judge` also accepts `--judge`, `--reasoning`, and `--batch-size`. Judges marked `:batch` in `judges.txt` submit OpenRouter batches and exit; rerun `judge` to poll them, and the score log is written once every verdict is cached. `generate` accepts `--reasoning lowest|default` and `--limit` for a smoke test.
@@ -58,6 +57,7 @@ A judge passes a response only when its JSON verdict says `pass` and its score i
 - `logs/manifest.json` records the runs used to build reports.
 - `evaluation-results/results-<judge>-<effort>.csv` and `.json` hold per-judge details, usage, costs, and summaries.
 - `evaluation-results/results.csv` combines pass counts and mean scores across judges.
+- `evaluation-results/report.html` is a self-contained single-file HTML report for browsing models and prompts.
 - `evaluation-results/model-prices.csv` lists standard-context prices and an effective price per million tokens.
 
 Generation answers are cached permanently and scoped to the resolved model version. A judge verdict is cached by judge version, reasoning effort, criteria, schema, prompt, and exact answer, so re-running a judge costs nothing when the inputs are unchanged.
