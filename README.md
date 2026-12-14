@@ -32,7 +32,7 @@ uv run chattest price           # refresh model-prices.csv
 
 `generate` and `judge` accept a list of model IDs to restrict the run. `judge` also accepts `--judge`, `--reasoning`, and `--batch-size`. Judges marked `:batch` in `judges.txt` submit OpenRouter batches and exit; rerun `judge` to poll them, and the score log is written once every verdict is cached. `generate` accepts `--reasoning lowest|default` and `--limit` for a smoke test.
 
-Both phases skip work whose output log already exists: `generate` skips candidates with a complete generation log, and `judge` skips judges with a score log. Use `--force` to run them again anyway; it also disables the answer or verdict cache so the work is actually redone. Rerun with `--force` after changing `system-prompt.md`, `user-messages.md`, or `criteria.md`.
+Both phases skip work that is already done: `generate` skips candidates with a complete generation log, and `judge` judges only the generation samples its score log does not contain yet, keeping the existing verdicts. Adding models to `models.txt` and rerunning `generate` then `judge` therefore fills in just the new models. Use `--force` to run them again anyway; it also disables the answer or verdict cache so the work is actually redone. Rerun with `--force` after changing `system-prompt.md`, `user-messages.md`, or `criteria.md`.
 
 Both commands accept `--dry-run`, which reports what would run without calling any API:
 

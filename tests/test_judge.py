@@ -98,14 +98,24 @@ def test_judge_calls_the_grader_and_caches_a_live_verdict(tmp_path, monkeypatch)
     assert cache.read(cache.key(judge, CRITERIA, case.prompt, answer))["source"] == "live"
 
 
-def _generation_log(tmp_path, case, candidate):
+def _generation_log(tmp_path, case, candidate, name="generation.eval"):
     from chattest.tasks import generation_task
 
     task = generation_task([case], [candidate], "System")
     log = eval(task, model="mockllm/model", display="none", log_dir=str(tmp_path / "staging"), score=False)[0]
-    generation_path = tmp_path / "logs" / "generations" / "generation.eval"
+    generation_path = tmp_path / "logs" / "generations" / name
     write_eval_log(log, generation_path)
     return generation_path
+
+
+def _candidate(name: str) -> ResolvedModel:
+    return ResolvedModel(
+        requested=name,
+        slug=name,
+        version=f"{name}-v1",
+        reasoning_label="low",
+        reasoning={"effort": "low"},
+    )
 
 
 def test_batch_judge_submits_and_exits_without_scoring(tmp_path, monkeypatch):
@@ -220,3 +230,90 @@ def test_judge_force_ignores_cached_verdicts(tmp_path, monkeypatch):
     assert score.value == 0.4
     assert score.explanation == "Fresh verdict."
     assert score.metadata["source"] == "live"
+
+
+def test_judge_scores_only_generation_logs_missing_from_the_score_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    case = Case("Case title", "The full prompt.")
+    first_path = _generation_log(tmp_path, case, _candidate("lab/first"), "first.eval")
+    second_path = _generation_log(tmp_path, case, _candidate("lab/second"), "second.eval")
+
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    first_answer = read_eval_log(first_path).samples[0].output.completion
+    first_key = cache.key(judge, CRITERIA, case.prompt, first_answer)
+    cache.write(first_key, {"pass": True, "score": 0.8, "reason": "Old verdict.", "source": "legacy"})
+
+    first_score_log = run_judge(tmp_path, judge, {"lab/first": first_path}, CRITERIA, display="none")
+    # The old verdict must come from the score log, not the cache.
+    (tmp_path / "logs" / "verdicts" / f"{first_key}.json").unlink()
+
+    calls = []
+
+    def grader(input, tools, tool_choice, config):
+        calls.append(1)
+        verdict = {"pass": True, "score": 0.75, "reason": "New verdict."}
+        return ModelOutput.from_content(model="mockllm/grader", content=json.dumps(verdict))
+
+    monkeypatch.setattr(
+        "chattest.judge.judge_model",
+        lambda judge, batch_size=100: get_model("mockllm/grader", custom_outputs=grader),
+    )
+
+    path = run_judge(
+        tmp_path,
+        judge,
+        {"lab/first": first_path, "lab/second": second_path},
+        CRITERIA,
+        display="none",
+    )
+
+    assert path == first_score_log
+    scored = read_eval_log(path)
+    by_id = {sample.id: sample for sample in scored.samples}
+    assert len(by_id) == 2
+    assert by_id["lab/first::Case title"].scores["rubric"].explanation == "Old verdict."
+    assert by_id["lab/second::Case title"].scores["rubric"].explanation == "New verdict."
+    assert len(calls) == 1
+
+
+def test_batch_judge_submits_only_samples_missing_from_the_score_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    case = Case("Case title", "The full prompt.")
+    first_path = _generation_log(tmp_path, case, _candidate("lab/first"), "first.eval")
+    second_path = _generation_log(tmp_path, case, _candidate("lab/second"), "second.eval")
+
+    sync_judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low")
+    cache = VerdictCache(tmp_path / "logs" / "verdicts")
+    first_answer = read_eval_log(first_path).samples[0].output.completion
+    first_key = cache.key(sync_judge, CRITERIA, case.prompt, first_answer)
+    cache.write(
+        first_key,
+        {"pass": True, "score": 0.8, "reason": "Old verdict.", "source": "legacy"},
+    )
+    run_judge(tmp_path, sync_judge, {"lab/first": first_path}, CRITERIA, display="none")
+    # The old verdict must come from the score log, not the cache.
+    (tmp_path / "logs" / "verdicts" / f"{first_key}.json").unlink()
+
+    judge = JudgeSpec(requested="judge/model", slug="judge/model", version="judge/model-v1", effort="low", batch=True)
+    submitted = []
+
+    def fake_submit(spec, rubric, items, *, batch_size):
+        submitted.extend(key for key, _, _ in items)
+        return {"batch-1": [key for key, _, _ in items]}
+
+    monkeypatch.setattr("chattest.batch.submit_batches", fake_submit)
+
+    assert (
+        run_judge(
+            tmp_path,
+            judge,
+            {"lab/first": first_path, "lab/second": second_path},
+            CRITERIA,
+            display="none",
+        )
+        is None
+    )
+    assert len(submitted) == 1
+    state = json.loads((tmp_path / "logs" / "batches" / "results-judge-model-low.json").read_text())
+    assert [len(keys) for keys in state["batches"].values()] == [1]

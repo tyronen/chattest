@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from inspect_ai import score
-from inspect_ai.log import EvalLog, read_eval_log, write_eval_log
+from inspect_ai.log import EvalLog, EvalSample, read_eval_log, write_eval_log
 
 from .catalog import JudgeSpec
 from .manifest import record_judge, score_log_path, verdicts_dir
@@ -27,6 +27,55 @@ def combine_logs(paths: list[Path]) -> EvalLog:
     return combined
 
 
+def _sample_key(sample: EvalSample) -> tuple[str, int]:
+    return sample.id, sample.epoch
+
+
+def _same_answer(left: EvalSample, right: EvalSample) -> bool:
+    return (left.metadata or {}).get("prompt") == (right.metadata or {}).get("prompt") and (
+        left.output.completion if left.output else None
+    ) == (right.output.completion if right.output else None)
+
+
+def plan_judging(combined: EvalLog, existing: EvalLog | None, *, force: bool) -> list[EvalSample]:
+    """Generation samples that are not already judged in the existing score log."""
+    samples = combined.samples or []
+    if force or existing is None:
+        return list(samples)
+    judged = {_sample_key(sample): sample for sample in (existing.samples or [])}
+    pending = []
+    for sample in samples:
+        previous = judged.get(_sample_key(sample))
+        if previous is None or not _same_answer(previous, sample):
+            pending.append(sample)
+    return pending
+
+
+def _with_samples(log: EvalLog, samples: list[EvalSample]) -> EvalLog:
+    return log.model_copy(update={"samples": samples})
+
+
+def merge_samples(
+    combined: EvalLog,
+    existing: EvalLog | None,
+    scored: EvalLog,
+) -> list[EvalSample]:
+    """Keep prior verdicts, slot in the newly scored samples, and retain any extras."""
+    judged = {_sample_key(sample): sample for sample in ((existing.samples or []) if existing else [])}
+    fresh = {_sample_key(sample): sample for sample in (scored.samples or [])}
+    merged: list[EvalSample] = []
+    seen: set[tuple[str, int]] = set()
+    for sample in combined.samples or []:
+        key = _sample_key(sample)
+        merged_sample = judged.get(key)
+        if merged_sample is None:
+            merged_sample = fresh.get(key, sample)
+        merged.append(merged_sample)
+        seen.add(key)
+    merged.extend(sample for key, sample in judged.items() if key not in seen)
+    return merged
+
+
 def run_judge(
     root: Path,
     judge: JudgeSpec,
@@ -40,44 +89,59 @@ def run_judge(
 ) -> Path | None:
     """Score generation logs with one judge. Batch judges submit, exit, and finish on a later run."""
     path = score_log_path(root, judge)
-    if path.exists() and not force:
+    existing = read_eval_log(path) if path.exists() and not force else None
+    combined = combine_logs(list(generation_logs.values()))
+    pending = plan_judging(combined, existing, force=force)
+    if not pending:
         print(
-            f"Skipping {judge.report_stem}: {path} exists (use --force to judge again)",
+            f"Skipping {judge.report_stem}: every generation sample is already judged in {path} "
+            "(use --force to judge again)",
             flush=True,
         )
         return path
     cache = VerdictCache(verdicts_dir(root))
-    combined = combine_logs(list(generation_logs.values()))
     if judge.batch:
         return _run_batch_judge(
-            root, judge, combined, cache, criteria, batch_size=batch_size, force=force, dry_run=dry_run
+            root,
+            judge,
+            combined,
+            pending,
+            existing,
+            cache,
+            criteria,
+            batch_size=batch_size,
+            force=force,
+            dry_run=dry_run,
         )
-    cached = 0 if force else sum(
-        1
-        for sample in combined.samples or []
-        if cache.read(cache.key(judge, criteria, sample.metadata["prompt"], sample.output.completion)) is not None
+    cached = (
+        0
+        if force
+        else sum(
+            1
+            for sample in pending
+            if cache.read(cache.key(judge, criteria, sample.metadata["prompt"], sample.output.completion)) is not None
+        )
     )
-    total = len(combined.samples or [])
+    total = len(pending)
     print(
-        f"{judge.requested} [{judge.effort}, sync]: "
-        f"{cached} cached verdicts, {total - cached} judgments needed",
+        f"{judge.requested} [{judge.effort}, sync]: {cached} cached verdicts, {total - cached} judgments needed",
         flush=True,
     )
     if dry_run:
         print(
-            f"Dry run: {total - cached} judgment(s) would be requested."
-            + ("" if total > cached else " No API calls."),
+            f"Dry run: {total - cached} judgment(s) would be requested." + ("" if total > cached else " No API calls."),
             flush=True,
         )
         return None
     scored = score(
-        combined,
+        _with_samples(combined, pending),
         {"rubric": rubric_scorer(judge, criteria, cache, refresh=force)},
         model="mockllm/model",
         model_roles={"grader": judge_model(judge, batch_size=batch_size)},
         action="overwrite",
         display=display,
     )
+    scored.samples = merge_samples(combined, existing, scored)
     write_eval_log(scored, path)
     record_judge(root, judge, path)
     print(f"Saved {judge.report_stem} -> {path}", flush=True)
@@ -88,6 +152,8 @@ def _run_batch_judge(
     root: Path,
     judge: JudgeSpec,
     combined: EvalLog,
+    pending: list[EvalSample],
+    existing: EvalLog | None,
     cache: VerdictCache,
     criteria: str,
     *,
@@ -106,9 +172,8 @@ def _run_batch_judge(
         submit_batches,
     )
 
-    samples = combined.samples or []
     keys: dict[str, tuple[str, str]] = {}
-    for sample in samples:
+    for sample in pending:
         prompt = sample.metadata["prompt"]
         answer = sample.output.completion
         keys[cache.key(judge, criteria, prompt, answer)] = (prompt, answer)
@@ -144,8 +209,7 @@ def _run_batch_judge(
     )
     if dry_run:
         print(
-            f"Dry run: {len(unsubmitted)} judgment(s) would be submitted."
-            + ("" if unsubmitted else " No API calls."),
+            f"Dry run: {len(unsubmitted)} judgment(s) would be submitted." + ("" if unsubmitted else " No API calls."),
             flush=True,
         )
         return None
@@ -179,13 +243,14 @@ def _run_batch_judge(
 
     sync_judge = replace(judge, batch=False)
     scored = score(
-        combined,
+        _with_samples(combined, pending),
         {"rubric": rubric_scorer(sync_judge, criteria, cache)},
         model="mockllm/model",
         model_roles={"grader": judge_model(sync_judge, batch_size=batch_size)},
         action="overwrite",
         display="none",
     )
+    scored.samples = merge_samples(combined, existing, scored)
     path = score_log_path(root, judge)
     write_eval_log(scored, path)
     record_judge(root, judge, path)
