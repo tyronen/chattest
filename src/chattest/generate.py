@@ -30,6 +30,8 @@ def _log_is_complete(path: Path, expected_samples: int, *, exact: bool) -> bool:
         samples = read_eval_log(path).samples or []
     except Exception:
         return False
+    if any(sample.error for sample in samples):
+        return False
     return len(samples) == expected_samples if exact else len(samples) >= expected_samples
 
 

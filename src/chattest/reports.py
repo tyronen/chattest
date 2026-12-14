@@ -171,6 +171,15 @@ def read_effective_prices(path: Path) -> dict[str, str]:
         return {}
 
 
+def read_effective_prices_by_model(path: Path) -> dict[str, str]:
+    """Map requested model IDs to effective prices for the HTML report."""
+    try:
+        with path.open(encoding="utf-8", newline="") as file:
+            return {row["model"]: row[EFFECTIVE_PRICE_COLUMN] for row in csv.DictReader(file)}
+    except FileNotFoundError:
+        return {}
+
+
 def write_aggregate(output: Path, reports: list[tuple[JudgeSpec, list[dict]]]) -> None:
     names = [judge.requested.rsplit("/", 1)[-1] for judge, _ in reports]
     name_counts = {name: names.count(name) for name in names}

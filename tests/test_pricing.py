@@ -16,12 +16,12 @@ def test_price_report_uses_cached_share_and_token_ratio():
     }
     text, prices = price_report(["lab/model"], catalog)
     rows = list(csv.DictReader(StringIO(text)))
-    assert prices == {"lab/model-v1": "0.83915764"}
+    assert prices == {"lab/model-v1": "0.84639554"}
     assert rows[0]["model version"] == "lab/model-v1"
     assert rows[0]["input (USD/MTok)"] == "1.000000"
     assert rows[0]["cached input (USD/MTok)"] == "0.1000000"
     assert rows[0]["output (USD/MTok)"] == "2.000000"
-    assert rows[0][list(rows[0])[-1]] == "0.83915764"
+    assert rows[0][list(rows[0])[-1]] == "0.84639554"
 
 
 def test_results_with_prices_appends_the_column_and_matches_versions(tmp_path):

@@ -15,7 +15,13 @@ from .judge import run_judge
 from .manifest import generation_logs, judge_specs, score_log_path
 from .manifest import mode as manifest_mode
 from .pricing import write_prices
-from .reports import read_results, write_aggregate, write_report
+from .reports import (
+    PRICING_REPORT,
+    read_effective_prices_by_model,
+    read_results,
+    write_aggregate,
+    write_report,
+)
 
 ROOT = Path.cwd()
 
@@ -130,7 +136,8 @@ def _cmd_report(root: Path, args) -> int:
         raise ValueError("No score logs found; run `chattest judge` first")
     write_aggregate(output, reports)
     texts = read_prompts_and_answers(root, [judge for judge, _ in reports])
-    write_html_report(output, reports, texts)
+    prices = read_effective_prices_by_model(output / PRICING_REPORT)
+    write_html_report(output, reports, texts, prices)
     print(f"Reports, results.csv, and report.html saved to {output}")
     return int(any(row["status"] == "error" for _, results in reports for row in results))
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 
 import pytest
 
@@ -112,3 +113,20 @@ def test_writes_self_contained_html_report(tmp_path):
     assert "lab/one" in content
     assert "Prompt A" in content
     assert "Answer B" in content
+
+
+def test_html_report_adds_cost_column_and_pareto_frontier(tmp_path):
+    results = [
+        row("lab/cheap", "T", "pass", 0.6),
+        row("lab/dear", "T", "pass", 0.6),
+        row("lab/mid", "T", "fail", 0.2),
+    ]
+    texts = {("lab/cheap", "T"): ("Prompt", "Answer")}
+    prices = {"lab/cheap": "0.10000000", "lab/dear": "1.00000000", "lab/mid": "0.05000000"}
+    path = write_html_report(tmp_path, [(judge("judge/one"), results)], texts, prices)
+    payload = json.loads(
+        re.search(r"const DATA = (\{.*?\});\n", path.read_text(encoding="utf-8"), re.S).group(1)
+    )
+    costs = {model["id"]: model["cost"] for model in payload["models"]}
+    assert costs == {"lab/cheap": 0.1, "lab/dear": 1.0, "lab/mid": 0.05}
+    assert [model["id"] for model in payload["pareto"]] == ["lab/mid", "lab/cheap"]

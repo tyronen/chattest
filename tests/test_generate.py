@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 from inspect_ai import eval
-from inspect_ai.log import write_eval_log
+from inspect_ai.log import EvalError, read_eval_log, write_eval_log
 
 from chattest.catalog import ResolvedModel
 from chattest.generate import run_generation
@@ -83,6 +83,21 @@ def test_force_regenerates_and_disables_the_answer_cache(tmp_path, monkeypatch):
         run_generation(tmp_path, [resolved], cases, "System", force=True)
 
     assert seen["cache"] is False
+
+
+def test_reruns_when_a_logged_sample_failed(tmp_path, monkeypatch, capsys):
+    cases = [Case("Case", "Prompt")]
+    resolved = candidate()
+    write_generation_log(tmp_path, cases, resolved)
+    path = generation_log_path(tmp_path, resolved)
+    log = read_eval_log(path)
+    log.samples[0].error = EvalError(message="boom", traceback="", traceback_ansi="")
+    write_eval_log(log, path)
+    monkeypatch.setattr("chattest.generate.eval", lambda *args, **kwargs: pytest.fail("eval was called"))
+
+    run_generation(tmp_path, [resolved], cases, "System", dry_run=True)
+
+    assert "Would generate lab/model" in capsys.readouterr().out
 
 
 def test_reruns_when_the_log_has_fewer_samples_than_cases(tmp_path, monkeypatch, capsys):

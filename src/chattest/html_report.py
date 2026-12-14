@@ -33,10 +33,37 @@ def read_prompts_and_answers(root: Path, judges: list[JudgeSpec]) -> dict[tuple[
     return texts
 
 
+def _cost(value: str | None) -> float | None:
+    try:
+        return float(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _pareto_frontier(models_data: list[dict]) -> list[dict]:
+    """Models no other model beats on both pass rate and effective cost."""
+    frontier = []
+    for model in models_data:
+        if model["cost"] is None:
+            continue
+        dominated = any(
+            other["cost"] is not None
+            and other["mean_pass"] >= model["mean_pass"]
+            and other["cost"] <= model["cost"]
+            and (other["mean_pass"] > model["mean_pass"] or other["cost"] < model["cost"])
+            for other in models_data
+        )
+        if not dominated:
+            frontier.append(model)
+    return sorted(frontier, key=lambda m: (m["cost"], -m["mean_pass"], m["id"]))
+
+
 def _build_payload(
     reports: list[tuple[JudgeSpec, list[dict]]],
     texts: dict[tuple[str, str], tuple[str, str]],
+    prices: dict[str, str] | None = None,
 ) -> dict:
+    prices = prices or {}
     # Aggregate pass & score per (model, topic) across judges
     cell_passes: dict[tuple[str, str], list[int]] = {}
     cell_scores: dict[tuple[str, str], list[float]] = {}
@@ -78,6 +105,7 @@ def _build_payload(
                 "id": model,
                 "mean_pass": sum(model_passes) / len(model_passes) if model_passes else 0.0,
                 "mean_score": sum(model_scores) / len(model_scores) if model_scores else 0.0,
+                "cost": _cost(prices.get(model)),
             }
         )
     models_data.sort(key=lambda m: (-m["mean_pass"], -m["mean_score"], m["id"]))
@@ -122,7 +150,12 @@ def _build_payload(
                 "answer": answer,
             }
 
-    return {"models": models_data, "topics": topics_data, "entries": entries}
+    return {
+        "models": models_data,
+        "topics": topics_data,
+        "entries": entries,
+        "pareto": _pareto_frontier(models_data),
+    }
 
 
 _HTML_TEMPLATE = r"""<!doctype html>
@@ -350,6 +383,7 @@ function renderMarkdown(md) {
 
 function pct(x) { return (x * 100).toFixed(1) + "%"; }
 function num(x) { return x.toFixed(3); }
+function cost(x) { return x == null ? "&mdash;" : "$" + x.toFixed(3); }
 
 function badge(entry) {
   const cls = entry.pass_rate >= 0.5 ? "pass" : "fail";
@@ -364,6 +398,9 @@ const sortState = {
 function sortRows(rows, key, dir) {
   return [...rows].sort((a, b) => {
     const va = a[key], vb = b[key];
+    if (va == null && vb == null) return a.id.localeCompare(b.id);
+    if (va == null) return 1;
+    if (vb == null) return -1;
     if (typeof va === "string") return dir * va.localeCompare(vb);
     return dir * (va - vb) || a.id.localeCompare(b.id);
   });
@@ -393,7 +430,16 @@ function renderIndex() {
     <tr>
       <td><a href="#model/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td>
       <td class="num">${pct(m.mean_pass)}</td>
+      <td class="num">${cost(m.cost)}</td>
       <td class="num">${num(m.mean_score)}</td>
+    </tr>
+  `).join("");
+
+  const paretoRows = (DATA.pareto || []).map(m => `
+    <tr>
+      <td><a href="#model/${encodeURIComponent(m.id)}">${esc(m.id)}</a></td>
+      <td class="num">${pct(m.mean_pass)}</td>
+      <td class="num">${cost(m.cost)}</td>
     </tr>
   `).join("");
 
@@ -411,8 +457,17 @@ function renderIndex() {
     <div class="tables">
       <div class="card">
         <h2>Models (${DATA.models.length})</h2>
+        <div class="meta">
+          Effective chat cost: USD per million tokens at a 3.48:1 input/output ratio
+          with 53.9% cache hits.
+        </div>
         <table>
-          <thead><tr>${thHtml("models", "id", "Model", false)}${thHtml("models", "mean_pass", "Pass", true)}${thHtml("models", "mean_score", "Score", true)}</tr></thead>
+          <thead><tr>
+            ${thHtml("models", "id", "Model", false)}
+            ${thHtml("models", "mean_pass", "Pass", true)}
+            ${thHtml("models", "cost", "Cost", true)}
+            ${thHtml("models", "mean_score", "Score", true)}
+          </tr></thead>
           <tbody>${modelRows}</tbody>
         </table>
       </div>
@@ -423,6 +478,14 @@ function renderIndex() {
           <tbody>${topicRows}</tbody>
         </table>
       </div>
+    </div>
+    <div class="card">
+      <h2>Pareto frontier (${(DATA.pareto || []).length})</h2>
+      <div class="meta">Models no other model beats on both pass rate and effective chat cost, cheapest first.</div>
+      <table>
+        <thead><tr><th>Model</th><th class="num">Pass</th><th class="num">Cost</th></tr></thead>
+        <tbody>${paretoRows}</tbody>
+      </table>
     </div>
   `;
 }
@@ -504,9 +567,10 @@ def write_html_report(
     output: Path,
     reports: list[tuple[JudgeSpec, list[dict]]],
     texts: dict[tuple[str, str], tuple[str, str]],
+    prices: dict[str, str] | None = None,
 ) -> Path:
     output.mkdir(parents=True, exist_ok=True)
-    payload = _build_payload(reports, texts)
+    payload = _build_payload(reports, texts, prices)
     # Escape </script> if present inside model outputs
     serialized = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     page = _HTML_TEMPLATE.replace("__PAYLOAD__", serialized)
